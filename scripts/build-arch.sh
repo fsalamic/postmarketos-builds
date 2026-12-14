@@ -236,7 +236,7 @@ log "Updating system and installing packages"
 # back to the "Pro Audio" profile, which doesn't route sound to the speakers.
 in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf \
 	alsa-utils pipewire pipewire-pulse wireplumber rtkit \
-	cloud-guest-utils tuned tuned-ppd $PACKAGES"
+	cloud-guest-utils tuned tuned-ppd libnotify $PACKAGES"
 if in_chroot "pacman -Q pipewire-alsa" >/dev/null 2>&1; then
 	in_chroot "pacman -Rdd $PACMAN_OPTS pipewire-alsa"
 fi
@@ -375,6 +375,56 @@ balanced=pipa-balanced
 performance=pipa-performance
 TUNED
 in_chroot "systemctl enable tuned.service tuned-ppd.service"
+
+# Xiaomi Smart Pen: it charges wirelessly on the magnetic strip through the
+# Nuvolta NU1665 chip, which shows up as power supply "nuvolta-1665" (present =
+# pen attached, capacity = pen battery). The driver sends no change events, so
+# a small user service polls it and shows desktop notifications.
+cat > "$R/usr/local/bin/pipa-pen-notify" <<'PEN'
+#!/bin/sh
+PSY=/sys/class/power_supply/nuvolta-1665
+[ -d "$PSY" ] || exit 0
+notify() { notify-send -a "Smart Pen" -i input-tablet "$1" "$2"; }
+capacity() {
+	c=$(cat "$PSY/capacity" 2>/dev/null) || c=-1
+	[ "$c" -ge 0 ] 2>/dev/null && [ "$c" -le 100 ] && echo "$c" || echo -1
+}
+last=0 full=0 n=0
+while :; do
+	present=$(cat "$PSY/present" 2>/dev/null || echo 0)
+	if [ "$present" = 1 ] && [ "$last" != 1 ]; then
+		sleep 5   # the chip needs a moment to read the pen's battery
+		c=$(capacity)
+		if [ "$c" -ge 0 ]; then notify "Pen charging" "Battery: $c%"
+		else notify "Pen attached" "Charging"; fi
+		full=0 n=0
+	elif [ "$present" = 1 ]; then
+		n=$((n + 1))
+		if [ $((n % 12)) -eq 0 ] && [ "$full" = 0 ] && [ "$(capacity)" = 100 ]; then
+			notify "Pen fully charged" "Battery: 100%"; full=1
+		fi
+	elif [ "$last" = 1 ]; then
+		notify "Pen detached" ""
+	fi
+	last=$present
+	sleep 5
+done
+PEN
+chmod 755 "$R/usr/local/bin/pipa-pen-notify"
+cat > "$R/usr/lib/systemd/user/pipa-pen-notify.service" <<'PEN'
+[Unit]
+Description=Notifications for Xiaomi Smart Pen charging
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/pipa-pen-notify
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+PEN
+in_chroot "systemctl --global enable pipa-pen-notify.service"
 
 # Wi-Fi power saving on the ath11k chip stalls traffic for seconds at a time
 # without disconnecting, which breaks streaming (YouTube stops after the
