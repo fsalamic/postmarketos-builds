@@ -228,7 +228,23 @@ in_chroot "pacman -Rdd $PACMAN_OPTS linux-aarch64 || true"
 rm -rf "$R/boot"/*
 
 log "Updating system and installing packages"
-in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf $PACKAGES"
+# Audio: pipewire, pipewire-pulse and wireplumber, listed explicitly so pacman
+# doesn't pick pulseaudio for Plasma's sound applet. rtkit gives PipeWire
+# realtime priority. NOT pipewire-alsa: it points ALSA's "default" device at
+# PipeWire, and the Pad 6's UCM config uses the mixer "default:<card>" to reach
+# the real sound card. With pipewire-alsa that fails, and WirePlumber falls
+# back to the "Pro Audio" profile, which doesn't route sound to the speakers.
+in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf \
+	alsa-utils pipewire pipewire-pulse wireplumber rtkit $PACKAGES"
+if in_chroot "pacman -Q pipewire-alsa" >/dev/null 2>&1; then
+	in_chroot "pacman -Rdd $PACMAN_OPTS pipewire-alsa"
+fi
+
+# The pipa kernel is built without Landlock, which pacman's download sandbox
+# needs ("restricting filesystem access failed"). Turn the sandbox off.
+if ! grep -q '^DisableSandbox' "$R/etc/pacman.conf"; then
+	sed -i '/^\[options\]/a DisableSandbox' "$R/etc/pacman.conf"
+fi
 
 # ESP goes on /boot from here on
 mount "$BOOT_DEV" "$R/boot"
@@ -251,6 +267,36 @@ for p in usr/share/alsa/ucm2/Xiaomi usr/share/alsa/ucm2/conf.d/sm8250 \
 	fi
 done
 in_chroot "depmod -a $KVER"
+
+# WirePlumber settings from pmOS's soc-qcom package (16-bit, 48 kHz, large
+# buffers for all ALSA devices). Without them PipeWire opens the sound card
+# with settings the Pad 6's speaker amplifiers (aw88261) can't start with
+# ("start failure (-1)"), and there is no sound.
+mkdir -p "$R/etc/wireplumber/wireplumber.conf.d"
+if [ -f "$WORK/pmos_root/usr/share/wireplumber/wireplumber.conf.d/51-qcom.conf" ]; then
+	cp "$WORK/pmos_root/usr/share/wireplumber/wireplumber.conf.d/51-qcom.conf" \
+		"$R/etc/wireplumber/wireplumber.conf.d/51-qcom.conf"
+else
+	cat > "$R/etc/wireplumber/wireplumber.conf.d/51-qcom.conf" <<'WP'
+monitor.alsa.rules = [
+  {
+    matches = [
+      { node.name = "~alsa_input.*" },
+      { node.name = "~alsa_output.*" }
+    ]
+    actions = {
+      update-props = {
+        audio.format         = "S16LE"
+        audio.rate           = 48000
+        api.alsa.period-size = 4096
+        api.alsa.period-num  = 6
+        api.alsa.headroom    = 512
+      }
+    }
+  }
+]
+WP
+fi
 
 log "Copying bootloader, kernel and device tree from postmarketOS"
 cp -r "$WORK/pmos_boot/." "$R/boot/"
