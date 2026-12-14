@@ -268,6 +268,39 @@ for p in usr/share/alsa/ucm2/Xiaomi usr/share/alsa/ucm2/conf.d/sm8250 \
 done
 in_chroot "depmod -a $KVER"
 
+# Bluetooth address. The QCA6390 takes its address from the device tree, which
+# Xiaomi's bootloader fills in but U-Boot leaves empty, so the kernel keeps the
+# controller "unconfigured" and BlueZ/Plasma never see it. Set a stable,
+# locally administered address derived from the machine ID at every boot.
+mkdir -p "$R/usr/local/bin"
+cat > "$R/usr/local/bin/pipa-bt-addr" <<'BT'
+#!/bin/sh
+# Wait for the UART Bluetooth chip (hci_uart loads a few seconds into boot).
+i=0
+while [ ! -e /sys/class/bluetooth/hci0 ] && [ $i -lt 30 ]; do
+	sleep 1; i=$((i + 1))
+done
+[ -e /sys/class/bluetooth/hci0 ] || exit 0
+addr=$(sha256sum /etc/machine-id | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*/02:\1:\2:\3:\4:\5/')
+btmgmt --index 0 public-addr "$addr" || true
+BT
+chmod 755 "$R/usr/local/bin/pipa-bt-addr"
+cat > "$R/etc/systemd/system/pipa-bt-addr.service" <<'BT'
+[Unit]
+Description=Set Bluetooth address for the Xiaomi Pad 6
+After=systemd-modules-load.service
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pipa-bt-addr
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
+BT
+in_chroot "systemctl enable pipa-bt-addr.service"
+
 # Wi-Fi power saving on the ath11k chip stalls traffic for seconds at a time
 # without disconnecting, which breaks streaming (YouTube stops after the
 # buffered part). Turn it off.
