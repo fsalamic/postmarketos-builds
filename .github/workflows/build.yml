@@ -5,8 +5,39 @@ on:
   schedule:
     - cron: '0 0 * * 5' # Start build every friday
 
+# One run at a time: the runner's pmbootstrap work dir is shared, and each run
+# picks the next free release number. A newer run waits for the current one.
+concurrency:
+  group: build-pipa-images
+  cancel-in-progress: false
+
+# Publishing GitHub releases needs write access to the repository contents
+permissions:
+  contents: write
+
 jobs:
+  # One release per run, tagged <date>.<n>: the date (Europe/Sarajevo) and
+  # the how-many-th release of that day. Computed once, so all panels of the
+  # matrix upload to the same release.
+  release-tag:
+    runs-on: self-hosted
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Pick the release tag
+        id: tag
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Sarajevo' }).format(new Date());
+            const refs = await github.paginate(github.rest.git.listMatchingRefs,
+              { owner: context.repo.owner, repo: context.repo.repo, ref: `tags/${date}.` });
+            const n = Math.max(0, ...refs.map(r => parseInt(r.ref.split('.').pop(), 10) || 0)) + 1;
+            core.info(`Release tag: ${date}.${n}`);
+            core.setOutput('tag', `${date}.${n}`);
+
   build-image:
+    needs: release-tag
     strategy:
       fail-fast: false
       # One runner, shared pmbootstrap work dir: build one panel at a time
@@ -25,6 +56,9 @@ jobs:
       - name: Create artifact directory
         run: |
             mkdir -p out
+            # Compressed copies of every image, published as a GitHub release
+            # at the end (out/ is emptied before each build)
+            rm -rf release && mkdir -p release
 
       - name: Substitute placeholders in configs
         run: |
@@ -109,6 +143,8 @@ jobs:
              cp -L "$f" "out/$(basename "${f%.img}")-${{ matrix.panel }}-none.img"
            done
            ls -lh out/
+           # Stage for the GitHub release
+           for f in out/*; do xz -T0 -6 -c "$f" > "release/$(basename "$f").xz"; done
 
       - name: Upload artifacts xiaomi-pipa without DE
         uses: actions/upload-artifact@v4
@@ -128,6 +164,8 @@ jobs:
              cp -L "$f" "out/$(basename "${f%.img}")-${{ matrix.panel }}-plasma.img"
            done
            ls -lh out/
+           # Stage for the GitHub release
+           for f in out/*; do xz -T0 -6 -c "$f" > "release/$(basename "$f").xz"; done
 
       - name: Upload artifacts xiaomi-pipa with KDE Plasma Desktop
         uses: actions/upload-artifact@v4
@@ -146,6 +184,7 @@ jobs:
            if [ -z "$KERNEL" ]; then echo "linux-xiaomi-pipa apk not found"; exit 1; fi
            cp "$KERNEL" out/
            ls -lh out/
+           cp out/*.apk release/
 
       - name: Upload artifacts xiaomi-pipa kernel
         uses: actions/upload-artifact@v4
@@ -169,6 +208,8 @@ jobs:
              out/arch-xiaomi-pipa-${{ matrix.panel }}.img arch-pipa.conf
            sudo chown "$(id -u):$(id -g)" out/*.img
            ls -lh out/
+           # Stage for the GitHub release
+           for f in out/*; do xz -T0 -6 -c "$f" > "release/$(basename "$f").xz"; done
 
       - name: Upload artifacts xiaomi-pipa Arch Linux ARM
         uses: actions/upload-artifact@v4
@@ -176,6 +217,40 @@ jobs:
            name: xiaomi-pipa-${{ matrix.panel }}-arch
            path: out/*.img
            retention-days: 7
+
+      - name: Prepare the release files
+        run: |
+           cd release
+           # GitHub release assets can be at most 2 GiB: split bigger files
+           for f in *; do
+             if [ "$(stat -c %s "$f")" -gt 2000000000 ]; then
+               split -d -b 1900M "$f" "$f.part"
+               rm "$f"
+             fi
+           done
+           sha256sum * > "SHA256SUMS-${{ matrix.panel }}.txt"
+           ls -lh
+
+      - name: Publish the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+           tag_name: ${{ needs.release-tag.outputs.tag }}
+           name: Xiaomi Pad 6 images ${{ needs.release-tag.outputs.tag }}
+           target_commitish: ${{ github.sha }}
+           files: release/*
+           fail_on_unmatched_files: true
+           make_latest: true
+           body: |
+             Built from ${{ github.sha }} (${{ github.event_name }} run #${{ github.run_number }}).
+
+             - `*-none.img.xz`: postmarketOS without a desktop
+             - `*-plasma.img.xz`: postmarketOS with KDE Plasma
+             - `arch-xiaomi-pipa-*.img.xz`: Arch Linux ARM with KDE Plasma
+             - `linux-xiaomi-pipa-*.apk`: the kernel package
+
+             Images are xz-compressed: unpack them with 7-Zip or `xz -d` before flashing. Files over 2 GB are split into `.part00`, `.part01`, …;
+             join them first (`cat f.part* > f` on Linux, `copy /b f.part00+f.part01 f`
+             on Windows). Check downloads against `SHA256SUMS-*.txt`.
 
       - name: Show pmbootstrap log on failure
         if: failure()
