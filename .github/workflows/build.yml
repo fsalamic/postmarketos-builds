@@ -58,6 +58,30 @@ jobs:
           git reset --hard origin/main
           git log -1 --format='pmaports: %h %ci %s'
 
+      - name: Build the pipa kernel with USB-C DisplayPort
+        run: |
+           # pmOS's linux-xiaomi-pipa is built without CONFIG_TYPEC_DP_ALTMODE,
+           # so the USB-C port never switches to DisplayPort and display out
+           # doesn't work (the device tree already wires it up). Build the
+           # kernel ourselves with it enabled; the images below then use it
+           # (pkgrel is raised so it wins over the binary repo package).
+           cp xiaomi-pipa.cfg ~/.config/pmbootstrap_v3.cfg
+           pmbootstrap shutdown || true
+           cd ~/.local/var/pmbootstrap/cache_git/pmaports/device/testing/linux-xiaomi-pipa
+           sed -i 's/^# CONFIG_TYPEC_DP_ALTMODE is not set$/CONFIG_TYPEC_DP_ALTMODE=m/' config-xiaomi-pipa.aarch64
+           grep -qx 'CONFIG_TYPEC_DP_ALTMODE=m' config-xiaomi-pipa.aarch64
+           # Let Kconfig fill in anything the new option pulls in, instead of
+           # stopping at a prompt
+           if ! grep -q olddefconfig APKBUILD; then
+             sed -i 's|^\tcp "$srcdir/config-$_flavor.$arch" .config$|&\n\tmake ARCH="$_carch" LLVM=1 olddefconfig|' APKBUILD
+           fi
+           grep -q 'LLVM=1 olddefconfig' APKBUILD
+           PKGREL=$(sed -n 's/^pkgrel=//p' APKBUILD)
+           sed -i "s/^pkgrel=.*/pkgrel=$((PKGREL + 100))/" APKBUILD
+           git diff --stat
+           pmbootstrap checksum linux-xiaomi-pipa
+           pmbootstrap build --force linux-xiaomi-pipa
+
       - name: Build the xiaomi-pipa without DE
         run: |
            cp xiaomi-pipa.cfg ~/.config/pmbootstrap_v3.cfg
