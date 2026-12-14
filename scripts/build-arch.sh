@@ -398,6 +398,80 @@ WantedBy=multi-user.target
 GROW
 in_chroot "systemctl enable pipa-growroot.service"
 
+# Clock. The PMIC's RTC can't be set from Linux (Android stores the real time
+# as an offset elsewhere), so it reads 1972, but it keeps counting while the
+# tablet is off. Do the same as Android: save the difference to the real time
+# once network time is synced, and add it to the RTC at boot. The tablet then
+# has the right time from early boot, even without a network.
+cat > "$R/usr/local/bin/pipa-rtc" <<'RTC'
+#!/bin/sh
+F=/var/lib/pipa-rtc/offset
+RTC=/sys/class/rtc/rtc0/since_epoch
+# rtc-pm8xxx is a module; wait for it (kernels with RTC_HCTOSYS set the clock
+# to 1972 when it loads, so this must run after that)
+i=0
+while [ ! -r "$RTC" ] && [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done
+[ -r "$RTC" ] || exit 0
+case "$1" in
+restore)
+	[ -r "$F" ] || exit 0
+	t=$(( $(cat "$RTC") + $(cat "$F") ))
+	# Never go back before the time systemd restored (last shutdown): that
+	# would mean the RTC was reset, e.g. after a fully drained battery
+	[ "$t" -ge "$(date +%s)" ] || exit 0
+	date -u -s "@$t" >/dev/null
+	;;
+save)
+	# Only trust the system time once network time has synced
+	[ -e /run/systemd/timesync/synchronized ] || exit 0
+	mkdir -p "${F%/*}"
+	echo $(( $(date +%s) - $(cat "$RTC") )) > "$F.new" && mv "$F.new" "$F"
+	;;
+esac
+exit 0
+RTC
+chmod 755 "$R/usr/local/bin/pipa-rtc"
+cat > "$R/etc/systemd/system/pipa-rtc.service" <<'RTC'
+[Unit]
+Description=Set the clock from the RTC and its saved offset
+DefaultDependencies=no
+After=local-fs.target
+Before=time-set.target shutdown.target systemd-timesyncd.service
+Wants=time-set.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/pipa-rtc restore
+ExecStop=/usr/local/bin/pipa-rtc save
+
+[Install]
+WantedBy=sysinit.target
+RTC
+# Save the offset as soon as network time has synced, not only at shutdown
+cat > "$R/etc/systemd/system/pipa-rtc-save.path" <<'RTC'
+[Unit]
+Description=Save the RTC offset once network time is synced
+
+[Path]
+PathExists=/run/systemd/timesync/synchronized
+
+[Install]
+WantedBy=multi-user.target
+RTC
+cat > "$R/etc/systemd/system/pipa-rtc-save.service" <<'RTC'
+[Unit]
+Description=Save the RTC offset
+
+[Service]
+Type=oneshot
+# Stay "active", or the PathExists= unit would start it again and again
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/pipa-rtc save
+RTC
+in_chroot "systemctl enable pipa-rtc.service pipa-rtc-save.path systemd-timesyncd.service"
+
 # Power profiles (Plasma's battery applet): tuned-ppd offers the
 # power-profiles-daemon interface. This SoC has no platform profiles, so the
 # profiles set the CPU governor; power saver also caps the big cores.
