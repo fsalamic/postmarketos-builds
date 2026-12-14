@@ -264,8 +264,51 @@ log "Extra initramfs modules: ${EXTRA_MODULES:-none}"
 mkdir -p "$R/etc/mkinitcpio.conf.d"
 cat > "$R/etc/mkinitcpio.conf.d/pipa.conf" <<EOF
 # Modules from the postmarketOS initramfs for the Xiaomi Pad 6, plus UFS storage
-MODULES=(ufs_qcom? phy_qcom_qmp_ufs? $EXTRA_MODULES)
+MODULES=(ufs_qcom? phy_qcom_qmp_ufs? loop? $EXTRA_MODULES)
+# udev-based initramfs, so the pipa-subpart hook can run before the root mount
+HOOKS=(base udev modconf kms keyboard keymap block pipa-subpart filesystems fsck)
 EOF
+
+# The image is flashed into the Android 'userdata' partition and has its own
+# partition table (4096-byte sectors) inside it. Linux does not look for
+# partitions inside a partition, so map userdata as a loop device first; then
+# root=UUID=... finds the root partition on /dev/loop0p2.
+# (postmarketOS's own initramfs does the same for its "subpartitions".)
+mkdir -p "$R/etc/initcpio/install" "$R/etc/initcpio/hooks"
+cat > "$R/etc/initcpio/install/pipa-subpart" <<'HOOK'
+#!/bin/bash
+build() {
+	add_module loop
+	# util-linux losetup under its own name: busybox's may lack -b
+	add_binary /usr/bin/losetup /usr/bin/losetup-ul
+	add_runscript
+}
+help() {
+	echo "Map the partitions inside the Android userdata partition (Xiaomi Pad 6)"
+}
+HOOK
+cat > "$R/etc/initcpio/hooks/pipa-subpart" <<'HOOK'
+#!/usr/bin/ash
+run_hook() {
+	local dev=/dev/disk/by-partlabel/userdata i=0
+	# UFS can take a moment to show up
+	while [ ! -b "$dev" ] && [ "$i" -lt 20 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ ! -b "$dev" ]; then
+		err "pipa-subpart: $dev not found"
+		return 1
+	fi
+	# Already mapped (hook ran twice)?
+	if losetup-ul -j "$dev" | grep -q .; then
+		return 0
+	fi
+	msg ":: pipa-subpart: mapping partitions inside $dev"
+	losetup-ul -b 4096 -P -f "$dev" || err "pipa-subpart: losetup failed"
+	udevadm settle
+}
+HOOK
 cat > "$R/etc/mkinitcpio.d/pipa.preset" <<EOF
 # Kernel from postmarketOS (linux-xiaomi-pipa); not managed by pacman
 ALL_kver="$KVER"

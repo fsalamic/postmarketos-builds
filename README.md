@@ -19,6 +19,23 @@ The workflow also builds an Arch Linux ARM (aarch64) image, `xiaomi-pipa-tianma-
 
 The kernel is not managed by pacman: kernel updates come from rebuilding the image.
 
+## U-Boot
+
+The tablet boots through U-Boot, flashed to the Android `boot` partition. It maps the `userdata` partition, where the image goes, and starts systemd-boot from it over UEFI. The separate **Build U-Boot for pipa** workflow ([`.github/workflows/uboot.yml`](.github/workflows/uboot.yml)) builds it following the [device wiki page](https://wiki.nura.eco/wiki/Xiaomi_Pad_6_(xiaomi-pipa)) and uploads `u-boot-xiaomi-pipa`. Run it from the Actions tab (Run workflow); you only need it once.
+
+## Installing
+
+See the [device wiki page](https://wiki.nura.eco/wiki/Xiaomi_Pad_6_(xiaomi-pipa)) for unlocking the bootloader, checking your panel and backing up Android first. Then, in fastboot mode (Volume Down + Power while plugging in USB):
+
+```
+fastboot erase dtbo
+fastboot flash boot u-boot-xiaomi-pipa.img
+fastboot flash userdata <image>.img    # wipes all Android data
+fastboot reboot
+```
+
+`<image>.img` is the rootfs image from the `none`, `plasma` or `arch` artifact. Never flash the kernel artifact to `boot` or use `pmbootstrap flasher flash_kernel`: that overwrites U-Boot. Don't use `qbootctl` either: switching boot slots with it can leave the tablet stuck in fastboot (see the wiki for the fix).
+
 ## Downloading
 
 You can download any built image from the [Actions tab](https://github.com/pipa-project/postmarketos-builds/actions). A GitHub account is required to download images.
