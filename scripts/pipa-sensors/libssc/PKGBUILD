@@ -1,0 +1,22 @@
+# Library that talks to the Qualcomm Sensor Core (SSC) on the sensor DSP.
+# Packaging follows Alpine's community/libssc.
+pkgname=libssc
+pkgver=0.4.4
+pkgrel=1
+pkgdesc="Library to expose Qualcomm Sensor Core sensors"
+arch=(aarch64)
+url="https://codeberg.org/DylanVanAssche/libssc"
+license=(GPL-3.0-or-later)
+depends=(glib2 libqmi protobuf-c)
+makedepends=(meson protobuf python python-protobuf python-gobject)
+source=("$pkgname-$pkgver.tar.gz::https://codeberg.org/DylanVanAssche/libssc/archive/v$pkgver.tar.gz")
+sha512sums=('9240970f6a70f4900ef2d8fad337dac815ea2602b3b395943326fb086f59d24dcf59b76bdbc6014ebd3c450eaad5393465ca038c165845ffe99bf8e282a5c170')
+
+build() {
+	arch-meson libssc build
+	meson compile -C build
+}
+
+package() {
+	meson install -C build --destdir "$pkgdir"
+}

@@ -1,0 +1,4 @@
+# Only the fastrpc user may talk to the DSPs.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-*", OWNER="fastrpc", GROUP="fastrpc", MODE="600"
+# Start the daemon when the sensor DSP shows up (it boots a few seconds in).
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", TAG+="systemd", ENV{SYSTEMD_WANTS}+="hexagonrpcd-sdsp.service"

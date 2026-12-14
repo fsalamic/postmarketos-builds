@@ -1,0 +1,26 @@
+# iio-sensor-proxy built with libssc, so it can read the accelerometer and
+# light sensor on the Qualcomm sensor DSP. Arch's own package is built without
+# it. A separate name keeps pacman -Syu from replacing it.
+pkgname=iio-sensor-proxy-ssc
+_pkgname=iio-sensor-proxy
+pkgver=3.9
+pkgrel=1
+pkgdesc="IIO sensors to D-Bus proxy, with Qualcomm SSC support"
+arch=(aarch64)
+url="https://gitlab.freedesktop.org/hadess/iio-sensor-proxy"
+license=(GPL-2.0-or-later)
+depends=(glib2 libgudev polkit libssc)
+makedepends=(meson)
+provides=("$_pkgname=$pkgver")
+conflicts=("$_pkgname")
+source=("https://gitlab.freedesktop.org/hadess/iio-sensor-proxy/-/archive/$pkgver/$_pkgname-$pkgver.tar.gz")
+sha512sums=('a89c842f8db2a1a36c1c7c990434bb57fd905224459170cba2ec56e79f1272acc4cac4221937704d5e9247f957d86fde716d25e2d1ccb80d88fa643b47edfda6')
+
+build() {
+	arch-meson "$_pkgname-$pkgver" build -Dssc-support=enabled
+	meson compile -C build
+}
+
+package() {
+	meson install -C build --destdir "$pkgdir"
+}

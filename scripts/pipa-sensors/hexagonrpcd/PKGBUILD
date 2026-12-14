@@ -1,0 +1,32 @@
+# FastRPC server for the Qualcomm sensor DSP (SLPI/"sdsp"). The DSP reads its
+# sensor configuration (HexagonFS, /usr/share/qcom/sm8250/Xiaomi/pipa) through
+# this daemon. Packaging follows Alpine's community/hexagonrpcd.
+pkgname=hexagonrpcd
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Qualcomm HexagonFS daemon"
+arch=(aarch64)
+url="https://github.com/linux-msm/hexagonrpc"
+license=(GPL-3.0-or-later)
+depends=(glibc)
+makedepends=(meson)
+source=("$pkgname-$pkgver.tar.gz::https://github.com/linux-msm/hexagonrpc/archive/refs/tags/v$pkgver.tar.gz"
+	hexagonrpcd-sdsp.service
+	fastrpc.sysusers
+	10-fastrpc.rules)
+sha512sums=('18ebe4beeed97018243bec5043b8395c07c76f1174085e41a32648fd481485076fefffa091700ca1f72163687405456e5537aa538bc4f08fecacb3f83e3a82d8'
+	'SKIP'
+	'SKIP'
+	'SKIP')
+
+build() {
+	arch-meson "hexagonrpc-$pkgver" build
+	meson compile -C build
+}
+
+package() {
+	meson install -C build --destdir "$pkgdir"
+	install -Dm644 hexagonrpcd-sdsp.service -t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 fastrpc.sysusers "$pkgdir/usr/lib/sysusers.d/fastrpc.conf"
+	install -Dm644 10-fastrpc.rules -t "$pkgdir/usr/lib/udev/rules.d/"
+}

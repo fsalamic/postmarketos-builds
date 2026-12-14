@@ -1,0 +1,6 @@
+# Xiaomi Pad 6: the accelerometer and proximity sensor sit on the sensor DSP
+# and are read through libssc. iio-sensor-proxy only enables the light sensor
+# and compass there by default (pmOS adds these in postmarketos-base-ui).
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-proximity"
+# Accelerometer orientation on this board (from pmOS device-xiaomi-pipa).
+SUBSYSTEM=="misc", KERNEL=="fastrpc-*", ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, -1"

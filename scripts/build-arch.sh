@@ -260,7 +260,7 @@ for d in usr/lib/firmware lib/firmware; do
 	fi
 done
 for p in usr/share/alsa/ucm2/Xiaomi usr/share/alsa/ucm2/conf.d/sm8250 \
-	usr/share/libinput/local-overrides.quirks; do
+	usr/share/libinput/local-overrides.quirks usr/share/qcom/sm8250/Xiaomi; do
 	if [ -e "$WORK/pmos_root/$p" ]; then
 		mkdir -p "$R/$(dirname "$p")"
 		cp -an "$WORK/pmos_root/$p" "$R/$(dirname "$p")/"
@@ -339,6 +339,14 @@ monitor.alsa.rules = [
 ]
 WP
 fi
+
+# Sensors (accelerometer for auto-rotate, light, proximity): build and install
+# hexagonrpcd, libssc and iio-sensor-proxy with libssc. The HexagonFS files
+# were copied from pmOS above, so install.sh doesn't download them.
+log "Building sensor support (hexagonrpcd, libssc, iio-sensor-proxy)"
+cp -r "$(dirname "$(readlink -f "$0")")/pipa-sensors" "$R/root/pipa-sensors"
+in_chroot "/root/pipa-sensors/install.sh"
+rm -rf "$R/root/pipa-sensors"
 
 log "Copying bootloader, kernel and device tree from postmarketOS"
 cp -r "$WORK/pmos_boot/." "$R/boot/"
