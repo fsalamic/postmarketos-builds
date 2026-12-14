@@ -269,11 +269,63 @@ for p in usr/share/alsa/ucm2/Xiaomi usr/share/alsa/ucm2/conf.d/sm8250 \
 done
 in_chroot "depmod -a $KVER"
 
-# Bluetooth address. The QCA6390 takes its address from the device tree, which
-# Xiaomi's bootloader fills in but U-Boot leaves empty, so the kernel keeps the
-# controller "unconfigured" and BlueZ/Plasma never see it. Set a stable,
-# locally administered address derived from the machine ID at every boot.
+# Factory MAC addresses. The QCA6390 gets its Wi-Fi and Bluetooth addresses
+# from the Android bootloader, which U-Boot replaces, so Wi-Fi makes up a
+# random MAC every boot and Bluetooth stays "unconfigured" (invisible to
+# BlueZ/Plasma). The real addresses are on the persist partition:
+#   wlan/wlan_mac.bin      text, "wlan0=2CFE4F......"
+#   bluetooth/.bt_nv.bin   6 raw bytes, in address order
+# pipa-macaddr reads them early at boot (mounting persist read-only and
+# unmounting it again) and leaves them in /run/pipa-mac for NetworkManager and
+# pipa-bt-addr. Without them, stable generated addresses are used instead.
 mkdir -p "$R/usr/local/bin"
+cat > "$R/usr/local/bin/pipa-macaddr" <<'MAC'
+#!/bin/sh
+OUT=/run/pipa-mac
+mkdir -p "$OUT"
+dev=/dev/disk/by-partlabel/persist
+i=0
+while [ ! -e "$dev" ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+[ -e "$dev" ] || exit 0
+mnt=$(mktemp -d)
+# ro,noload: never write to persist, not even a journal replay
+mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" "$mnt" || { rmdir "$mnt"; exit 0; }
+wlan=$(sed -n 's/^wlan0=\([0-9A-Fa-f]\{12\}\).*/\1/p' "$mnt/wlan/wlan_mac.bin" 2>/dev/null | head -1)
+bt=$(od -An -tx1 -N6 "$mnt/bluetooth/.bt_nv.bin" 2>/dev/null | tr -d ' \n')
+umount "$mnt"; rmdir "$mnt"
+
+fmt() { echo "$1" | tr 'a-f' 'A-F' | sed 's/\(..\)/\1:/g; s/:$//'; }
+valid() { [ ${#1} -eq 12 ] && [ "$1" != 000000000000 ] && [ "$1" != ffffffffffff ] && [ "$1" != FFFFFFFFFFFF ]; }
+
+if valid "$wlan"; then
+	fmt "$wlan" > "$OUT/wlan"
+	mkdir -p /run/NetworkManager/conf.d
+	printf '[connection]\nwifi.cloned-mac-address=%s\n' "$(cat "$OUT/wlan")" \
+		> /run/NetworkManager/conf.d/60-pipa-factory-mac.conf
+fi
+if valid "$bt"; then
+	fmt "$bt" > "$OUT/bt"
+fi
+exit 0
+MAC
+chmod 755 "$R/usr/local/bin/pipa-macaddr"
+cat > "$R/etc/systemd/system/pipa-macaddr.service" <<'MAC'
+[Unit]
+Description=Read the Xiaomi Pad 6 factory Wi-Fi and Bluetooth addresses
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=NetworkManager.service pipa-bt-addr.service bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/pipa-macaddr
+
+[Install]
+WantedBy=multi-user.target
+MAC
+in_chroot "systemctl enable pipa-macaddr.service"
+
 cat > "$R/usr/local/bin/pipa-bt-addr" <<'BT'
 #!/bin/sh
 # Wait for the UART Bluetooth chip (hci_uart loads a few seconds into boot).
@@ -282,14 +334,17 @@ while [ ! -e /sys/class/bluetooth/hci0 ] && [ $i -lt 30 ]; do
 	sleep 1; i=$((i + 1))
 done
 [ -e /sys/class/bluetooth/hci0 ] || exit 0
-addr=$(sha256sum /etc/machine-id | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*/02:\1:\2:\3:\4:\5/')
+# Factory address from persist (pipa-macaddr), else one derived from the
+# machine ID
+addr=$(cat /run/pipa-mac/bt 2>/dev/null) ||
+	addr=$(sha256sum /etc/machine-id | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*/02:\1:\2:\3:\4:\5/')
 btmgmt --index 0 public-addr "$addr" || true
 BT
 chmod 755 "$R/usr/local/bin/pipa-bt-addr"
 cat > "$R/etc/systemd/system/pipa-bt-addr.service" <<'BT'
 [Unit]
 Description=Set Bluetooth address for the Xiaomi Pad 6
-After=systemd-modules-load.service
+After=systemd-modules-load.service pipa-macaddr.service
 Before=bluetooth.service
 
 [Service]
@@ -435,12 +490,12 @@ cat > "$R/etc/NetworkManager/conf.d/wifi-powersave.conf" <<'NM'
 wifi.powersave = 2
 NM
 
-# Stable Wi-Fi MAC address. The QCA6390 gets no factory MAC under U-Boot (the
-# Android bootloader normally passes it in), so ath11k makes up a random one
-# every boot. Have NetworkManager use a generated MAC that stays the same
-# across reboots instead (pmOS does the same). A fixed stable-id gives one MAC
-# for all networks, derived from this install's NetworkManager secret key.
-cat > "$R/etc/NetworkManager/conf.d/stable-mac.conf" <<'NM'
+# Fallback Wi-Fi MAC if pipa-macaddr finds no factory address: ath11k would
+# make up a random one every boot, so have NetworkManager use a generated MAC
+# that stays the same across reboots (pmOS does the same). A fixed stable-id
+# gives one MAC for all networks, derived from this install's NetworkManager
+# secret key. /run/NetworkManager/conf.d/60-pipa-factory-mac.conf overrides it.
+cat > "$R/etc/NetworkManager/conf.d/50-stable-mac.conf" <<'NM'
 [device]
 wifi.scan-rand-mac-address=yes
 
@@ -486,6 +541,7 @@ log "Building sensor support (hexagonrpcd, libssc, iio-sensor-proxy)"
 cp -r "$(dirname "$(readlink -f "$0")")/pipa-sensors" "$R/root/pipa-sensors"
 in_chroot "/root/pipa-sensors/install.sh"
 rm -rf "$R/root/pipa-sensors"
+
 
 log "Copying bootloader, kernel and device tree from postmarketOS"
 cp -r "$WORK/pmos_boot/." "$R/boot/"
