@@ -257,16 +257,25 @@ cp -r "$WORK/pmos_boot/." "$R/boot/"
 rm -f "$R/boot/loader/entries/"*.conf
 for i in $E_INITRDS; do rm -f "$R/boot/$i"; done
 
-# Modules postmarketOS puts in its initramfs (display, touch, storage...)
-EXTRA_MODULES=$(find "$WORK/pmos_root/usr/share/mkinitfs" -name '*.modules' -o -name 'modules-initfs' 2>/dev/null | \
-	xargs -r cat | grep -v -E '^\s*(#|$)' | sort -u | sed 's/$/?/' | tr '\n' ' ' || true)
-log "Extra initramfs modules: ${EXTRA_MODULES:-none}"
+# Keep the initramfs minimal. In the pipa kernel, UFS storage, loop, ext4,
+# vfat and the display/GPU driver (msm) are built in, so no modules are needed
+# to reach the root partition. Drivers that are modules (touchscreen, DSPs via
+# qcom_q6v5_pas, qrtr, Wi-Fi...) must NOT load from the initramfs: their
+# firmware and qrtr are only on the root partition, and a driver that fails
+# there does not retry after boot. udev loads them from the real system.
+#
+# The built-in GPU driver asks for its firmware early, so that firmware goes
+# into the initramfs (a650 = Adreno 650; the zap shader is device-specific).
+GPU_FW=$(cd "$R" && find usr/lib/firmware \( -name 'a650_*' -o -path '*xiaomi/pipa*zap*' \) \
+	\( -type f -o -type l \) 2>/dev/null | sed 's|^|/|' | sort | tr '\n' ' ' || true)
+log "GPU firmware for the initramfs: ${GPU_FW:-none found}"
 mkdir -p "$R/etc/mkinitcpio.conf.d"
 cat > "$R/etc/mkinitcpio.conf.d/pipa.conf" <<EOF
-# Modules from the postmarketOS initramfs for the Xiaomi Pad 6, plus UFS storage
-MODULES=(ufs_qcom? phy_qcom_qmp_ufs? loop? $EXTRA_MODULES)
+# See scripts/build-arch.sh: everything needed to boot is built into the kernel
+MODULES=()
+FILES=($GPU_FW)
 # udev-based initramfs, so the pipa-subpart hook can run before the root mount
-HOOKS=(base udev modconf kms keyboard keymap block pipa-subpart filesystems fsck)
+HOOKS=(base udev modconf keyboard keymap block pipa-subpart filesystems fsck)
 EOF
 
 # The image is flashed into the Android 'userdata' partition and has its own
@@ -338,7 +347,8 @@ EOF
 log "System configuration"
 cat > "$R/etc/fstab" <<EOF
 UUID=$ROOT_UUID  /      ext4  rw,relatime  0 1
-UUID=$ESP_UUID  /boot  vfat  rw,relatime,fmask=0077,dmask=0077  0 2
+# nofail: a /boot problem must not stop the tablet from booting
+UUID=$ESP_UUID  /boot  vfat  rw,relatime,fmask=0077,dmask=0077,nofail,x-systemd.device-timeout=10s  0 2
 EOF
 echo "$HOSTNAME" > "$R/etc/hostname"
 
@@ -372,7 +382,25 @@ if [ -n "$ROOT_PASSWORD" ]; then
 	printf 'root:%s\n' "$ROOT_PASSWORD" | arch-chroot "$R" chpasswd
 else
 	in_chroot "passwd -l root"
+	# With root locked, systemd's emergency/rescue shell normally refuses to
+	# start ("the root account is locked"), leaving no way to see what went
+	# wrong. Allow it anyway: the bootloader is unlocked, so anyone holding
+	# the tablet can get root through fastboot regardless.
+	for unit in emergency rescue; do
+		mkdir -p "$R/etc/systemd/system/$unit.service.d"
+		cat > "$R/etc/systemd/system/$unit.service.d/sulogin-force.conf" <<'UNIT'
+[Service]
+Environment=SYSTEMD_SULOGIN_FORCE=1
+UNIT
+	done
 fi
+
+# Keep the journal on disk, so logs of a failed boot can be read afterwards
+mkdir -p "$R/var/log/journal" "$R/etc/systemd/journald.conf.d"
+cat > "$R/etc/systemd/journald.conf.d/persistent.conf" <<'UNIT'
+[Journal]
+Storage=persistent
+UNIT
 
 log "Enabling services: NetworkManager sshd $SERVICES"
 in_chroot "systemctl enable NetworkManager sshd $SERVICES"
