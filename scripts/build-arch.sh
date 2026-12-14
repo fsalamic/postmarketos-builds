@@ -612,6 +612,93 @@ WantedBy=graphical-session.target
 ROT
 in_chroot "systemctl --global enable pipa-autorotate-kick.service"
 
+# Start in landscape. The panel is portrait (1800x2880), so KWin starts the
+# login screen and new sessions upright until the accelerometer is ready.
+# Give Plasma Login Manager's KWin and new users a display config with the
+# built-in screen rotated to landscape (camera on top) at scale 2.25.
+mkdir -p "$R/etc/skel/.config" "$R/var/lib/plasmalogin/.config"
+cat > "$R/etc/skel/.config/kwinoutputconfig.json" <<'KWIN'
+[
+    {
+        "name": "outputs",
+        "data": [
+            {
+                "abmLevel": 0,
+                "allowDdcCi": true,
+                "allowSdrSoftwareBrightness": false,
+                "autoBrightnessCurve": [
+                    [
+                        0,
+                        1
+                    ]
+                ],
+                "autoRotation": "InTabletMode",
+                "automaticBrightness": false,
+                "brightness": 0.9,
+                "colorPowerTradeoff": "PreferEfficiency",
+                "colorProfileSource": "sRGB",
+                "connectorName": "DSI-1",
+                "detectedDdcCi": false,
+                "edrPolicy": "always",
+                "hdrColorProfileSource": "EDID",
+                "hdrIccProfilePath": "",
+                "highDynamicRange": false,
+                "iccProfilePath": "",
+                "maxBitsPerColor": 0,
+                "mode": {
+                    "cvt": {
+                        "clock": 785245,
+                        "flags": 0,
+                        "hdisplay": 1800,
+                        "hskew": 0,
+                        "hsyncEnd": 2004,
+                        "hsyncStart": 2000,
+                        "htotal": 2096,
+                        "vdisplay": 2880,
+                        "vscan": 0,
+                        "vsyncEnd": 2908,
+                        "vsyncStart": 2906,
+                        "vtotal": 3122
+                    },
+                    "flags": 1
+                },
+                "overscan": 0,
+                "rgbRange": "Automatic",
+                "scale": 2.25,
+                "sdrBrightness": 200,
+                "sdrGamutWideness": 0,
+                "sharpness": 0,
+                "transform": "Rotated270",
+                "vrrPolicy": "Never",
+                "wideColorGamut": false
+            }
+        ]
+    },
+    {
+        "name": "setups",
+        "data": [
+            {
+                "lidClosed": false,
+                "outputs": [
+                    {
+                        "enabled": true,
+                        "outputIndex": 0,
+                        "position": {
+                            "x": 0,
+                            "y": 0
+                        },
+                        "priority": 1,
+                        "replicationSource": ""
+                    }
+                ]
+            }
+        ]
+    }
+]
+KWIN
+cp "$R/etc/skel/.config/kwinoutputconfig.json" "$R/var/lib/plasmalogin/.config/"
+in_chroot "chown -R plasmalogin:plasmalogin /var/lib/plasmalogin/.config"
+
 # Wi-Fi power saving on the ath11k chip stalls traffic for seconds at a time
 # without disconnecting, which breaks streaming (YouTube stops after the
 # buffered part). Turn it off.
