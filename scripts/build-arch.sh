@@ -235,7 +235,8 @@ log "Updating system and installing packages"
 # the real sound card. With pipewire-alsa that fails, and WirePlumber falls
 # back to the "Pro Audio" profile, which doesn't route sound to the speakers.
 in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf \
-	alsa-utils pipewire pipewire-pulse wireplumber rtkit $PACKAGES"
+	alsa-utils pipewire pipewire-pulse wireplumber rtkit \
+	cloud-guest-utils $PACKAGES"
 if in_chroot "pacman -Q pipewire-alsa" >/dev/null 2>&1; then
 	in_chroot "pacman -Rdd $PACMAN_OPTS pipewire-alsa"
 fi
@@ -300,6 +301,36 @@ TimeoutStartSec=60
 WantedBy=multi-user.target
 BT
 in_chroot "systemctl enable pipa-bt-addr.service"
+
+# Grow the root partition and filesystem to fill userdata on first boot. The
+# image is only IMG_SIZE big; userdata is 100+ GB.
+cat > "$R/usr/local/bin/pipa-growroot" <<'GROW'
+#!/bin/sh
+set -e
+root=$(findmnt -no SOURCE /)
+disk=/dev/$(lsblk -no PKNAME "$root")
+part=$(cat "/sys/class/block/$(basename "$root")/partition")
+# growpart exits 1 when there is nothing to grow
+growpart "$disk" "$part" || true
+partx -u "$disk" || true
+resize2fs "$root"
+touch /var/lib/pipa-growroot-done
+GROW
+chmod 755 "$R/usr/local/bin/pipa-growroot"
+cat > "$R/etc/systemd/system/pipa-growroot.service" <<'GROW'
+[Unit]
+Description=Grow the root filesystem to fill userdata
+ConditionPathExists=!/var/lib/pipa-growroot-done
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pipa-growroot
+
+[Install]
+WantedBy=multi-user.target
+GROW
+in_chroot "systemctl enable pipa-growroot.service"
 
 # Wi-Fi power saving on the ath11k chip stalls traffic for seconds at a time
 # without disconnecting, which breaks streaming (YouTube stops after the
