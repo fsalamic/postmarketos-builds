@@ -56,13 +56,30 @@ jobs:
             || { echo "preboot line not found in qcom-phone.env (U-Boot changed?)"; exit 1; }
           grep '^preboot=' board/qualcomm/qcom-phone.env
 
+      - name: Rotate the screen to landscape
+        working-directory: u-boot
+        run: |
+          # The panel is portrait (1800x2880); the tablet is used in landscape.
+          # U-Boot's text console (also used by the systemd-boot menu) rotates
+          # by the simple-framebuffer's "rot" property: 1 = 90 degrees
+          # clockwise, matching KWin's Rotated270. Only U-Boot's own device
+          # tree is changed; Linux boots with its own.
+          DTS=dts/upstream/src/arm64/qcom/sm8250-xiaomi-pipa.dts
+          grep -q 'framebuffer@9c000000' "$DTS" \
+            || { echo "framebuffer@9c000000 not in $DTS (U-Boot changed?)"; exit 1; }
+          printf '\n&{/chosen/framebuffer@9c000000} {\n\trot = <1>;\n};\n' >> "$DTS"
+          tail -4 "$DTS"
+
       - name: Configure
         working-directory: u-boot
         run: |
           make qcom_defconfig qcom-phone.config
           ./scripts/config --enable CONFIG_BLKMAP --enable CONFIG_CMD_BLKMAP
+          # Rotated text console; the TrueType console can't rotate
+          ./scripts/config --enable CONFIG_CONSOLE_ROTATION --enable CONFIG_VIDEO_FONT_16X32
           ./scripts/config --set-str CONFIG_DEFAULT_DEVICE_TREE "qcom/sm8250-xiaomi-pipa"
           make olddefconfig
+          grep -qx 'CONFIG_CONSOLE_ROTATION=y' .config
 
       - name: Build
         working-directory: u-boot
