@@ -9,8 +9,8 @@
 set -euo pipefail
 
 # Example: log in to Plasma automatically (uncomment to use)
-# mkdir -p /etc/sddm.conf.d
-# cat > /etc/sddm.conf.d/autologin.conf <<EOF
+# mkdir -p /etc/plasmalogin.conf.d
+# cat > /etc/plasmalogin.conf.d/autologin.conf <<EOF
 # [Autologin]
 # User=$USERNAME
 # Session=plasma
