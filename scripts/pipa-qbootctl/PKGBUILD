@@ -1,0 +1,28 @@
+# qbootctl marks the current Android A/B boot slot as successful. Without it,
+# the Xiaomi bootloader counts every boot as failed and after about 7 reboots
+# switches to the other slot (which has no U-Boot), so the tablet lands in
+# fastboot. pmOS runs the same "qbootctl -m" at every boot (soc-qcom-qbootctl).
+# Only -m is used: switching slots with qbootctl can brick the device.
+pkgname=qbootctl
+pkgver=0.2.2
+pkgrel=1
+pkgdesc="Tool for interacting with Android A/B slots, marks boots successful"
+arch=(aarch64)
+url="https://github.com/linux-msm/qbootctl"
+license=(GPL-3.0-or-later)
+depends=(glibc)
+makedepends=(meson linux-api-headers)
+source=("$pkgname-$pkgver.tar.gz::https://github.com/linux-msm/qbootctl/archive/refs/tags/$pkgver.tar.gz"
+	qbootctl.service)
+sha512sums=('95f56e1eb7b19da2e9ac6accc57b1470928e765591299cc381c9440c61a2722622c83a3b2b511c2d302f4797f79bee21298043eb801c2479934229cc802f9864'
+	'SKIP')
+
+build() {
+	arch-meson "$pkgname-$pkgver" build
+	meson compile -C build
+}
+
+package() {
+	meson install -C build --destdir "$pkgdir"
+	install -Dm644 qbootctl.service -t "$pkgdir/usr/lib/systemd/system/"
+}

@@ -553,6 +553,20 @@ cp -r "$(dirname "$(readlink -f "$0")")/pipa-sensors" "$R/root/pipa-sensors"
 in_chroot "/root/pipa-sensors/install.sh"
 rm -rf "$R/root/pipa-sensors"
 
+# Mark every boot successful in the Android A/B slot metadata, or the
+# bootloader switches to the other slot (no U-Boot there) after ~7 reboots and
+# the tablet ends up in fastboot. base-devel is already there from the sensor
+# build above.
+log "Building qbootctl"
+cp -r "$(dirname "$(readlink -f "$0")")/pipa-qbootctl" "$R/var/tmp/pipa-qbootctl"
+in_chroot "useradd -r -d /var/tmp/pipa-qbootctl pipa-qbootctl-build &&
+	chown -R pipa-qbootctl-build: /var/tmp/pipa-qbootctl &&
+	cd /var/tmp/pipa-qbootctl &&
+	runuser -u pipa-qbootctl-build -- makepkg -f --noconfirm &&
+	pacman -U --noconfirm /var/tmp/pipa-qbootctl/qbootctl-*.pkg.tar.* &&
+	userdel pipa-qbootctl-build &&
+	systemctl enable qbootctl.service"
+rm -rf "$R/var/tmp/pipa-qbootctl"
 
 log "Copying bootloader, kernel and device tree from postmarketOS"
 cp -r "$WORK/pmos_boot/." "$R/boot/"

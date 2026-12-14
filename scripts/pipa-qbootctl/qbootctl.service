@@ -1,0 +1,11 @@
+[Unit]
+Description=Mark the current A/B boot slot as successful
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/qbootctl -m
+
+[Install]
+WantedBy=multi-user.target
