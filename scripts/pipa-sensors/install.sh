@@ -22,7 +22,7 @@ BUILDER=pipa-sensors-build
 
 echo "==> Installing build tools"
 pacman -S --needed --noconfirm base-devel meson glib2 libgudev polkit libqmi \
-	protobuf protobuf-c python python-protobuf python-gobject qt6-sensors
+	gobject-introspection protobuf protobuf-c python python-protobuf python-gobject qt6-sensors
 
 # makepkg refuses to run as root: build as a temporary user.
 BUILD_HOME=$(mktemp -d /var/tmp/pipa-sensors.XXXXXX)
