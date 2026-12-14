@@ -15,7 +15,7 @@
 # Usage: sudo scripts/build-arch.sh <postmarketOS image> <output image> [settings]
 #   settings: optional settings file, see arch-pipa.conf in the repository root
 #
-# Needs (Ubuntu): libarchive-tools qemu-user-static binfmt-support
+# Needs (Ubuntu): libarchive-tools qemu-user-static binfmt-support android-sdk-libsparse-utils
 #                 arch-install-scripts dosfstools e2fsprogs util-linux curl
 
 set -euo pipefail
@@ -67,6 +67,8 @@ fi
 [ -n "$CONFIG" ] && log "Settings: $CONFIG (size $IMG_SIZE, user ${USERNAME:-none}, packages: ${PACKAGES:-none})"
 
 WORK=$(mktemp -d /var/tmp/arch-pipa.XXXXXX)
+PMOS_RAW=""
+ARCH_RAW=""
 cleanup() {
 	set +e
 	# gpg-agent started by pacman-key keeps the rootfs busy
@@ -76,28 +78,44 @@ cleanup() {
 		mountpoint -q "$m" && umount -R "$m"
 	done
 	# Detach every loop device backed by the two images
-	for img in "$PMOS_IMG" "$OUT_IMG"; do
-		[ -e "$img" ] && losetup -j "$img" | cut -d: -f1 | xargs -r -n1 losetup -d
+	for img in "$PMOS_RAW" "$ARCH_RAW"; do
+		[ -n "$img" ] && [ -e "$img" ] && losetup -j "$img" | cut -d: -f1 | xargs -r -n1 losetup -d
 	done
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
 
 # The tablet's storage uses 4096-byte sectors, and so do the partition tables
-# of the pmOS image and of our image. Instead of relying on the kernel to find
-# the partitions on a 4K loop device (losetup -b 4096 -P does not do that on
-# every host), read the partition table with sfdisk and attach each partition
-# as its own loop device at its byte offset.
+# of the pmOS image and of our image. We don't rely on the kernel finding the
+# partitions (losetup -P); instead:
+#   - attach the whole image as a loop device with 4096-byte sectors,
+#     so sfdisk reads/writes the partition table in 4K units
+#   - attach each partition as its own loop device at its byte offset
 SECTOR=4096
+# whole_loop <image> [extra losetup options]: loop device with 4K sectors
+whole_loop() {
+	local img=$1 dev
+	shift
+	dev=$(losetup -b $SECTOR -f --show "$@" "$img")
+	if [ "$(blockdev --getss "$dev")" != "$SECTOR" ]; then
+		losetup -d "$dev"
+		die "could not attach $img with $SECTOR-byte sectors"
+	fi
+	echo "$dev"
+}
 # part_loop <image> <partition number> [extra losetup options]
 part_loop() {
-	local img=$1 n=$2 start size
+	local img=$1 n=$2 whole start size
 	shift 2
-	read -r start size < <(sfdisk -q --sector-size $SECTOR -d "$img" | \
+	whole=$(whole_loop "$img" -r)
+	read -r start size < <(sfdisk -q -d "$whole" | \
 		awk -F'[=,]' -v n="$n" '/: start=/ { if (++i == n) { gsub(/ /, "", $2); gsub(/ /, "", $4); print $2, $4 } }')
+	losetup -d "$whole"
 	[ -n "${start:-}" ] && [ -n "${size:-}" ] || die "partition $n not found in $img"
 	losetup -f --show -o $((start * SECTOR)) --sizelimit $((size * SECTOR)) "$@" "$img"
 }
+# Android sparse images (made by img2simg) start with magic 0xed26ff3a
+is_sparse() { [ "$(head -c4 "$1" | od -An -tx4 | tr -d ' ')" = "ed26ff3a" ]; }
 
 # --- qemu binfmt -------------------------------------------------------------
 # pmbootstrap registers its own qemu-aarch64 handler (interpreter path inside
@@ -117,10 +135,18 @@ grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null || \
 
 # --- open the postmarketOS image --------------------------------------------
 log "Mounting postmarketOS image $PMOS_IMG"
+# pmbootstrap exports this device's image in Android sparse format
+if is_sparse "$PMOS_IMG"; then
+	log "Converting sparse image to raw"
+	PMOS_RAW="$WORK/pmos-raw.img"
+	simg2img "$PMOS_IMG" "$PMOS_RAW"
+else
+	PMOS_RAW="$PMOS_IMG"
+fi
 log "postmarketOS partition table:"
-sfdisk -q --sector-size $SECTOR -l "$PMOS_IMG"
-PMOS_BOOT_DEV=$(part_loop "$PMOS_IMG" 1 -r)
-PMOS_ROOT_DEV=$(part_loop "$PMOS_IMG" 2 -r)
+W=$(whole_loop "$PMOS_RAW" -r); sfdisk -q -l "$W"; losetup -d "$W"
+PMOS_BOOT_DEV=$(part_loop "$PMOS_RAW" 1 -r)
+PMOS_ROOT_DEV=$(part_loop "$PMOS_RAW" 2 -r)
 mkdir -p "$WORK/pmos_boot" "$WORK/pmos_root"
 mount -o ro "$PMOS_BOOT_DEV" "$WORK/pmos_boot"
 mount -o ro "$PMOS_ROOT_DEV" "$WORK/pmos_root"
@@ -159,17 +185,19 @@ curl -fsSL -o "$TARBALL.md5" "$ALARM_URL.md5"
 (cd "$CACHE" && md5sum -c "$(basename "$TARBALL").md5") || die "tarball checksum mismatch"
 
 # --- create the image ---------------------------------------------------------
-log "Creating $SIZE image $OUT_IMG"
-rm -f "$OUT_IMG"
-truncate -s "$SIZE" "$OUT_IMG"
-sfdisk -q --sector-size $SECTOR "$OUT_IMG" <<EOF
+log "Creating $SIZE image"
+ARCH_RAW="$WORK/arch-raw.img"
+truncate -s "$SIZE" "$ARCH_RAW"
+W=$(whole_loop "$ARCH_RAW")
+sfdisk -q "$W" <<EOF
 label: gpt
 size=512MiB, type=uefi, name=arch_boot
 type=linux, name=arch_root
 EOF
-sfdisk -q --sector-size $SECTOR -l "$OUT_IMG"
-BOOT_DEV=$(part_loop "$OUT_IMG" 1)
-ROOT_DEV=$(part_loop "$OUT_IMG" 2)
+sfdisk -q -l "$W"
+losetup -d "$W"
+BOOT_DEV=$(part_loop "$ARCH_RAW" 1)
+ROOT_DEV=$(part_loop "$ARCH_RAW" 2)
 mkfs.vfat -F 32 -S $SECTOR -s 1 -n ARCH_BOOT "$BOOT_DEV" >/dev/null
 mkfs.ext4 -q -F -L arch_root "$ROOT_DEV"
 ESP_UUID=$(blkid -s UUID -o value "$BOOT_DEV")
@@ -316,5 +344,16 @@ fi
 
 in_chroot "pacman -Scc $PACMAN_OPTS >/dev/null || true"
 
-log "Done: $OUT_IMG"
+log "Unmounting"
+# gpg-agent started by pacman-key would keep the rootfs busy
+chroot "$R" gpgconf --homedir /etc/pacman.d/gnupg --kill all 2>/dev/null || true
 sync
+umount -R "$R"
+losetup -d "$BOOT_DEV" "$ROOT_DEV"
+
+# Same format as the pmOS image: Android sparse, much smaller to upload, and
+# 'fastboot flash' takes it directly
+log "Writing sparse image $OUT_IMG"
+rm -f "$OUT_IMG"
+img2simg "$ARCH_RAW" "$OUT_IMG"
+log "Done: $OUT_IMG"
