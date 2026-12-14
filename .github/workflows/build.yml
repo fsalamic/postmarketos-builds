@@ -122,7 +122,8 @@ jobs:
            # Tools for building the Arch rootfs (no-op once installed)
            sudo apt-get install -y -qq --no-install-recommends \
              libarchive-tools qemu-user-static binfmt-support \
-             arch-install-scripts dosfstools e2fsprogs util-linux curl
+             arch-install-scripts dosfstools e2fsprogs util-linux curl \
+             android-sdk-libsparse-utils
            # Release pmbootstrap's mounts and loop devices first; the exported
            # (Plasma) image is only read for its bootloader, kernel and firmware
            pmbootstrap shutdown || true
