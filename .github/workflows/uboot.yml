@@ -1,0 +1,79 @@
+name: Build U-Boot for pipa
+# U-Boot is flashed to the Android boot partition of the Xiaomi Pad 6. It maps
+# the userdata partition as a disk and boots systemd-boot from the image there
+# (postmarketOS or Arch) over UEFI. Steps follow the device's wiki page:
+# https://wiki.nura.eco/wiki/Xiaomi_Pad_6_(xiaomi-pipa)
+#
+# Flash with:  fastboot flash boot u-boot-xiaomi-pipa.img
+# Never flash the kernel package or 'pmbootstrap flasher flash_kernel' to boot
+# afterwards: that overwrites U-Boot.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "U-Boot git branch or tag"
+        required: false
+        default: "master"
+  push:
+    paths:
+      - ".github/workflows/uboot.yml"
+
+jobs:
+  build-uboot:
+    runs-on: self-hosted
+    env:
+      UBOOT_REF: ${{ github.event.inputs.ref || 'master' }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu bison flex bc \
+            libssl-dev libgnutls28-dev uuid-dev \
+            python3 python3-dev python3-setuptools python3-pyelftools swig \
+            mkbootimg git
+
+      - name: Get U-Boot source
+        run: |
+          rm -rf u-boot
+          git clone --depth=1 --branch "$UBOOT_REF" https://source.denx.de/u-boot/u-boot.git
+          git -C u-boot log -1 --format='U-Boot: %h %ci %s'
+
+      - name: Map the userdata subpartitions at boot
+        working-directory: u-boot
+        run: |
+          # Make U-Boot expose the image inside userdata as a disk ("root")
+          sed -i "s/^preboot=.*\$/preboot=scsi scan; part start scsi 0 userdata userdata_start; part size scsi 0 userdata userdata_size; blkmap create root; blkmap map root 0 0x\${userdata_size} linear scsi 0 0x\${userdata_start}/" \
+            board/qualcomm/qcom-phone.env
+          grep -q '^preboot=.*blkmap map root' board/qualcomm/qcom-phone.env \
+            || { echo "preboot line not found in qcom-phone.env (U-Boot changed?)"; exit 1; }
+          grep '^preboot=' board/qualcomm/qcom-phone.env
+
+      - name: Configure
+        working-directory: u-boot
+        run: |
+          make qcom_defconfig qcom-phone.config
+          ./scripts/config --enable CONFIG_BLKMAP --enable CONFIG_CMD_BLKMAP
+          ./scripts/config --set-str CONFIG_DEFAULT_DEVICE_TREE "qcom/sm8250-xiaomi-pipa"
+          make olddefconfig
+
+      - name: Build
+        working-directory: u-boot
+        run: |
+          CROSS_COMPILE=aarch64-linux-gnu- make -j"$(nproc)"
+
+      - name: Package as Android boot image
+        working-directory: u-boot
+        run: |
+          gzip -f u-boot-nodtb.bin
+          cat u-boot-nodtb.bin.gz u-boot.dtb > u-boot-xiaomi-pipa.bin
+          mkbootimg --kernel u-boot-xiaomi-pipa.bin -o u-boot-xiaomi-pipa.img
+          mkdir -p ../out-uboot
+          cp u-boot-xiaomi-pipa.img ../out-uboot/
+          ls -lh ../out-uboot/
+
+      - name: Upload U-Boot
+        uses: actions/upload-artifact@v4
+        with:
+          name: u-boot-xiaomi-pipa
+          path: out-uboot/u-boot-xiaomi-pipa.img
+          retention-days: 30
