@@ -268,6 +268,15 @@ for p in usr/share/alsa/ucm2/Xiaomi usr/share/alsa/ucm2/conf.d/sm8250 \
 done
 in_chroot "depmod -a $KVER"
 
+# Wi-Fi power saving on the ath11k chip stalls traffic for seconds at a time
+# without disconnecting, which breaks streaming (YouTube stops after the
+# buffered part). Turn it off.
+mkdir -p "$R/etc/NetworkManager/conf.d"
+cat > "$R/etc/NetworkManager/conf.d/wifi-powersave.conf" <<'NM'
+[connection]
+wifi.powersave = 2
+NM
+
 # WirePlumber settings from pmOS's soc-qcom package (16-bit, 48 kHz, large
 # buffers for all ALSA devices). Without them PipeWire opens the sound card
 # with settings the Pad 6's speaker amplifiers (aw88261) can't start with
