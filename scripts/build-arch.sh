@@ -228,7 +228,7 @@ in_chroot "pacman -Rdd $PACMAN_OPTS linux-aarch64 || true"
 rm -rf "$R/boot"/*
 
 log "Updating system and installing packages"
-in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf $PACKAGES"
+in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf dosfstools $PACKAGES"
 
 # ESP goes on /boot from here on
 mount "$BOOT_DEV" "$R/boot"
@@ -264,7 +264,9 @@ log "Extra initramfs modules: ${EXTRA_MODULES:-none}"
 mkdir -p "$R/etc/mkinitcpio.conf.d"
 cat > "$R/etc/mkinitcpio.conf.d/pipa.conf" <<EOF
 # Modules from the postmarketOS initramfs for the Xiaomi Pad 6, plus UFS storage
-MODULES=(ufs_qcom? phy_qcom_qmp_ufs? loop? $EXTRA_MODULES)
+# qrtr*: the Qualcomm IPC router. Drivers such as ath11k (Wi-Fi) need it when
+# they probe; without it they fail with "failed to initialize qmi handle".
+MODULES=(ufs_qcom? phy_qcom_qmp_ufs? loop? qrtr? qrtr_mhi? qrtr_smd? $EXTRA_MODULES)
 # udev-based initramfs, so the pipa-subpart hook can run before the root mount
 HOOKS=(base udev modconf kms keyboard keymap block pipa-subpart filesystems fsck)
 EOF
@@ -338,7 +340,8 @@ EOF
 log "System configuration"
 cat > "$R/etc/fstab" <<EOF
 UUID=$ROOT_UUID  /      ext4  rw,relatime  0 1
-UUID=$ESP_UUID  /boot  vfat  rw,relatime,fmask=0077,dmask=0077  0 2
+# nofail: a problem with /boot must not stop the tablet from booting
+UUID=$ESP_UUID  /boot  vfat  rw,relatime,fmask=0077,dmask=0077,nofail,x-systemd.device-timeout=15s  0 2
 EOF
 echo "$HOSTNAME" > "$R/etc/hostname"
 
@@ -351,6 +354,15 @@ fi
 in_chroot "locale-gen"
 echo "LANG=$LOCALE" > "$R/etc/locale.conf"
 echo "KEYMAP=$KEYMAP" > "$R/etc/vconsole.conf"
+
+# If boot fails, systemd's emergency shell asks for the root password, and root
+# is locked by default, so you get no shell at all. Let it open without one.
+# (Anyone holding the tablet can then get a root shell when boot fails.)
+for unit in emergency rescue; do
+	mkdir -p "$R/etc/systemd/system/$unit.service.d"
+	printf '[Service]\nEnvironment=SYSTEMD_SULOGIN_FORCE=1\n' \
+		> "$R/etc/systemd/system/$unit.service.d/sulogin-force.conf"
+done
 
 log "Users"
 if [ "$REMOVE_ALARM_USER" = "yes" ] && in_chroot "id alarm" >/dev/null 2>&1; then
@@ -373,6 +385,38 @@ if [ -n "$ROOT_PASSWORD" ]; then
 else
 	in_chroot "passwd -l root"
 fi
+
+log "Qualcomm remoteproc helpers (Wi-Fi, audio DSP)"
+# Load the IPC router early on the running system too, before Wi-Fi/DSP drivers
+mkdir -p "$R/etc/modules-load.d"
+printf 'qrtr\nqrtr_mhi\nqrtr_smd\n' > "$R/etc/modules-load.d/qrtr.conf"
+# pd-mapper and tqftpserv serve the DSPs (protection domains, firmware files).
+# postmarketOS ships them, but its builds are musl, so take Arch's own where
+# its repositories have them.
+QCOM_PKGS=""
+for p in qrtr pd-mapper tqftpserv; do
+	if in_chroot "pacman -Si $p" >/dev/null 2>&1; then
+		QCOM_PKGS="$QCOM_PKGS $p"
+	else
+		log "  $p not in the Arch Linux ARM repositories, skipped"
+	fi
+done
+if [ -n "$QCOM_PKGS" ]; then
+	in_chroot "pacman -S $PACMAN_OPTS --needed $QCOM_PKGS"
+fi
+# Newer kernels have pd-mapper built in (qcom_pd_mapper); then the daemon is
+# not needed and would only clash with it
+if find "$R/usr/lib/modules/$KVER" -name 'qcom_pd_mapper.ko*' | grep -q .; then
+	log "  kernel has qcom_pd_mapper, not enabling the pd-mapper daemon"
+	QCOM_SERVICES="tqftpserv"
+else
+	QCOM_SERVICES="pd-mapper tqftpserv"
+fi
+for svc in $QCOM_SERVICES; do
+	if [ -e "$R/usr/lib/systemd/system/$svc.service" ]; then
+		SERVICES="$SERVICES $svc"
+	fi
+done
 
 log "Enabling services: NetworkManager sshd $SERVICES"
 in_chroot "systemctl enable NetworkManager sshd $SERVICES"
