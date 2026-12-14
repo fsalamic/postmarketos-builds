@@ -1,5 +1,5 @@
 name: Build pipa images new
-on: 
+on:
   push: # Build when push
   workflow_dispatch:
   schedule:
@@ -15,22 +15,26 @@ jobs:
     steps:
       - name: Check out build configurations
         uses: actions/checkout@v4
-        
+
       - name: Create artifact directory
         run: |
-            mkdir out
-        
+            mkdir -p out
+
       - name: Substitute placeholders in configs
         run: |
            find . -type f -name "*.cfg" -exec sed -i "s|HOME|$(echo $HOME)|;s|NPROC|$(nproc)|" {} +
 
       - name: Install pmbootstrap from git
         run: |
-          git clone --branch 3.11.1 --depth=1 https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git
+          git clone --depth=1 https://gitlab.nura.eco/nura/pmbootstrap.git
           mkdir -p ~/.local/bin
           # Remove existing symlink if it exists
           rm -f ~/.local/bin/pmbootstrap
           ln -s "$PWD/pmbootstrap/pmbootstrap.py" ~/.local/bin/pmbootstrap
+          # Self-hosted runner services don't have ~/.local/bin on PATH:
+          # add it for this step and for all later steps
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           pmbootstrap --version
 
       - name: Set up pmaports
@@ -38,6 +42,7 @@ jobs:
           echo -e '\n\n' | pmbootstrap init || true
           cd ~/.local/var/pmbootstrap/cache_git/pmaports
           git remote
+          git remote remove pipa 2>/dev/null || true
           git remote add pipa https://github.com/pipa-project/pmaports-pipa.git
           DEFAULT_BRANCH=$(git remote show pipa | awk '/HEAD branch/ {print $NF}')
           git fetch pipa $DEFAULT_BRANCH
@@ -46,11 +51,24 @@ jobs:
       - name: Build the xiaomi-pipa without DE
         run: |
            cp xiaomi-pipa.cfg ~/.config/pmbootstrap_v3.cfg
+           # pmbootstrap 3.x builds in strict mode by default and refuses to
+           # build its own build tools (abuild etc.) on the fly when the pipa
+           # pmaports fork has a different version than the binary repo.
+           # Even 'pmbootstrap build abuild' trips over this, because setting up
+           # the build chroot runs the same check. So: temporarily stop chroot
+           # setup from building anything, build the tools for both the host
+           # (x86_64) and the device (aarch64), then turn it back on.
+           # Each build is a no-op if that package is already up to date.
+           BUILD_TOOLS="abuild apk-tools build-base ccache git pigz"
+           pmbootstrap config build_pkgs_on_install False
+           pmbootstrap build --lax --arch x86_64 $BUILD_TOOLS
+           pmbootstrap build --lax --arch aarch64 $BUILD_TOOLS
+           pmbootstrap config build_pkgs_on_install True
            pmbootstrap install --password 147147
            pmbootstrap export
            cp /tmp/postmarketOS-export/boot.img out/boot-xiaomi-pipa.img
            cp /tmp/postmarketOS-export/xiaomi-pipa.img out/rootfs-xiaomi-pipa-none.img
-      
+
       - name: Upload artifacts xiaomi-pipa without DE
         uses: actions/upload-artifact@v4
         with:
@@ -63,27 +81,26 @@ jobs:
            yes | pmbootstrap zap
            rm -r out/*
            pmbootstrap install --password 147147 --add postmarketos-ui-plasma-desktop
-           cat /home/runner/.local/var/pmbootstrap/log.txt
+           cat ~/.local/var/pmbootstrap/log.txt
            pmbootstrap export
            cp /tmp/postmarketOS-export/boot.img out/boot-xiaomi-pipa.img
            cp /tmp/postmarketOS-export/xiaomi-pipa.img out/rootfs-xiaomi-pipa-plasma.img
-      
+
       - name: Upload artifacts xiaomi-pipa with KDE Plasma Desktop
         uses: actions/upload-artifact@v4
         with:
            name: xiaomi-pipa-plasma
            path: out/*.img*
            retention-days: 7
-           
+
       - name: Copy xiaomi-pipa kernel
         run: |
            rm -r out/*
            cp ~/.local/var/pmbootstrap/packages/edge/aarch64/linux-postmarketos-qcom-sm8250-pipa-*.apk out/
-      
+
       - name: Upload artifacts xiaomi-pipa kernel
         uses: actions/upload-artifact@v4
         with:
            name: xiaomi-pipa-kernel
            path: out/*.apk
            retention-days: 7
-
