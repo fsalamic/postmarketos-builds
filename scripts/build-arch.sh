@@ -338,7 +338,18 @@ done
 # machine ID
 addr=$(cat /run/pipa-mac/bt 2>/dev/null) ||
 	addr=$(sha256sum /etc/machine-id | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*/02:\1:\2:\3:\4:\5/')
-btmgmt --index 0 public-addr "$addr" || true
+# hci0 appears before the chip has loaded its firmware; until then the
+# command fails with "Invalid Index" (btmgmt still exits 0). Retry.
+i=0
+while [ $i -lt 30 ]; do
+	out=$(btmgmt --index 0 public-addr "$addr" 2>&1)
+	case "$out" in
+	*[Ff]ail*|*Invalid*|*[Rr]eject*) sleep 1; i=$((i + 1)) ;;
+	*) exit 0 ;;
+	esac
+done
+echo "Could not set Bluetooth address: $out" >&2
+exit 0
 BT
 chmod 755 "$R/usr/local/bin/pipa-bt-addr"
 cat > "$R/etc/systemd/system/pipa-bt-addr.service" <<'BT'
