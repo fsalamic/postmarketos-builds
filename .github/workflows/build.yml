@@ -58,7 +58,7 @@ jobs:
           git reset --hard origin/main
           git log -1 --format='pmaports: %h %ci %s'
 
-      - name: Build the pipa kernel with USB-C DisplayPort and RTC fix
+      - name: Build the pipa kernel with DisplayPort, RTC and Bluetooth fixes
         run: |
            # pmOS's linux-xiaomi-pipa is built without CONFIG_TYPEC_DP_ALTMODE,
            # so the USB-C port never switches to DisplayPort and display out
@@ -77,6 +77,12 @@ jobs:
            # runs in 1972. Keep systemd's time instead.
            sed -i 's/^CONFIG_RTC_HCTOSYS=y$/# CONFIG_RTC_HCTOSYS is not set/' config-xiaomi-pipa.aarch64
            grep -qx '# CONFIG_RTC_HCTOSYS is not set' config-xiaomi-pipa.aarch64
+           # Bluetooth without RFCOMM can't do headset calls/microphones (HFP/HSP)
+           # or serial profiles; without BNEP no Bluetooth tethering (PAN)
+           sed -i -e 's/^# CONFIG_BT_RFCOMM is not set$/CONFIG_BT_RFCOMM=m/' \
+                  -e 's/^# CONFIG_BT_BNEP is not set$/CONFIG_BT_BNEP=m/' config-xiaomi-pipa.aarch64
+           grep -qx 'CONFIG_BT_RFCOMM=m' config-xiaomi-pipa.aarch64
+           grep -qx 'CONFIG_BT_BNEP=m' config-xiaomi-pipa.aarch64
            # Let Kconfig fill in anything the new option pulls in, instead of
            # stopping at a prompt
            if ! grep -q olddefconfig APKBUILD; then
