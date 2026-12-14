@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# Build an Arch Linux ARM (aarch64) image for the Xiaomi Pad 6 (xiaomi-pipa).
+#
+# Arch Linux ARM has no support for this tablet, so the device-specific parts
+# are taken from a postmarketOS image built by pmbootstrap for the same device:
+#   - the whole EFI system partition (systemd-boot, kernel, device tree)
+#   - the kernel modules (/usr/lib/modules/<version>)
+#   - device firmware, ALSA UCM audio config and libinput quirks
+# Everything else is a stock Arch Linux ARM rootfs, with its own initramfs
+# built by mkinitcpio and a systemd-boot entry that points to it.
+#
+# The result has the same layout as the postmarketOS image (GPT with 4096-byte
+# sectors, FAT32 ESP + ext4 root), so it is flashed the same way.
+#
+# Usage: sudo scripts/build-arch.sh <postmarketOS image> <output image> [settings]
+#   settings: optional settings file, see arch-pipa.conf in the repository root
+#
+# Needs (Ubuntu): libarchive-tools qemu-user-static binfmt-support
+#                 arch-install-scripts dosfstools e2fsprogs util-linux curl
+
+set -euo pipefail
+
+USAGE="usage: $0 <postmarketOS image> <output image> [settings file]"
+PMOS_IMG=${1:?$USAGE}
+OUT_IMG=${2:?$USAGE}
+CONFIG=${3:-}
+
+# Defaults; the settings file overrides them
+IMG_SIZE="6G"
+HOSTNAME="pipa"
+TIMEZONE="UTC"
+LOCALE="en_US.UTF-8"
+KEYMAP="us"
+PACKAGES=""
+SERVICES=""
+USERNAME=""
+PASSWORD=""
+USER_GROUPS="wheel audio video input"
+ROOT_PASSWORD=""
+REMOVE_ALARM_USER="no"
+CUSTOMIZE_SCRIPT=""
+if [ -n "$CONFIG" ]; then
+	[ -f "$CONFIG" ] || { echo "ERROR: settings file not found: $CONFIG" >&2; exit 1; }
+	# shellcheck disable=SC1090
+	. "$CONFIG"
+	CONFIG_DIR=$(cd "$(dirname "$CONFIG")" && pwd)
+	if [ -n "$CUSTOMIZE_SCRIPT" ] && [ "${CUSTOMIZE_SCRIPT#/}" = "$CUSTOMIZE_SCRIPT" ]; then
+		CUSTOMIZE_SCRIPT="$CONFIG_DIR/$CUSTOMIZE_SCRIPT"
+	fi
+fi
+SIZE=$IMG_SIZE
+
+ALARM_URL=http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+CACHE=/var/cache/arch-pipa
+
+log() { echo "==> $*"; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "run as root (sudo)"
+[ -f "$PMOS_IMG" ] || die "postmarketOS image not found: $PMOS_IMG"
+if [ -n "$USERNAME" ] && [ -z "$PASSWORD" ]; then
+	die "USERNAME is set but PASSWORD is empty: the user could not log in"
+fi
+if [ -n "$CUSTOMIZE_SCRIPT" ] && [ ! -f "$CUSTOMIZE_SCRIPT" ]; then
+	die "customize script not found: $CUSTOMIZE_SCRIPT"
+fi
+[ -n "$CONFIG" ] && log "Settings: $CONFIG (size $IMG_SIZE, user ${USERNAME:-none}, packages: ${PACKAGES:-none})"
+
+WORK=$(mktemp -d /var/tmp/arch-pipa.XXXXXX)
+PLOOP=""
+LOOP=""
+cleanup() {
+	set +e
+	# gpg-agent started by pacman-key keeps the rootfs busy
+	[ -d "$WORK/root/etc/pacman.d/gnupg" ] && \
+		chroot "$WORK/root" gpgconf --homedir /etc/pacman.d/gnupg --kill all 2>/dev/null
+	for m in "$WORK/root/boot" "$WORK/root" "$WORK/pmos_boot" "$WORK/pmos_root"; do
+		mountpoint -q "$m" && umount -R "$m"
+	done
+	[ -n "$LOOP" ] && losetup -d "$LOOP"
+	[ -n "$PLOOP" ] && losetup -d "$PLOOP"
+	rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# --- qemu binfmt -------------------------------------------------------------
+# pmbootstrap registers its own qemu-aarch64 handler (interpreter path inside
+# its chroots, no 'F' flag), which cannot run binaries inside a foreign chroot.
+# Replace it with Ubuntu's qemu-user-static handler, which has the 'F' flag.
+log "Setting up qemu-aarch64 binfmt"
+if [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] && \
+	! grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64; then
+	echo -1 > /proc/sys/fs/binfmt_misc/qemu-aarch64
+fi
+systemctl restart systemd-binfmt || true
+if ! grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null; then
+	update-binfmts --enable qemu-aarch64 2>/dev/null || true
+fi
+grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null || \
+	die "qemu-aarch64 binfmt with 'F' flag not registered (is qemu-user-static installed?)"
+
+# --- open the postmarketOS image --------------------------------------------
+log "Mounting postmarketOS image $PMOS_IMG"
+PLOOP=$(losetup -b 4096 -P -r -f --show "$PMOS_IMG")
+udevadm settle
+mkdir -p "$WORK/pmos_boot" "$WORK/pmos_root"
+mount -o ro "${PLOOP}p1" "$WORK/pmos_boot"
+mount -o ro "${PLOOP}p2" "$WORK/pmos_root"
+
+log "postmarketOS boot partition:"
+(cd "$WORK/pmos_boot" && find . -maxdepth 3 | sort)
+
+KVERS=$(ls "$WORK/pmos_root/usr/lib/modules")
+[ "$(echo "$KVERS" | wc -l)" = 1 ] || die "expected one kernel in pmOS image, found: $KVERS"
+KVER=$KVERS
+log "Kernel version: $KVER"
+
+PMOS_ENTRY=$(find "$WORK/pmos_boot/loader/entries" -name '*.conf' 2>/dev/null | sort | head -1)
+[ -n "$PMOS_ENTRY" ] || die "no systemd-boot entry in pmOS boot partition (layout changed?)"
+log "Using pmOS boot entry $(basename "$PMOS_ENTRY"):"
+cat "$PMOS_ENTRY"
+entry_field() { awk -v k="$1" '$1 == k { $1 = ""; sub(/^ +/, ""); print }' "$PMOS_ENTRY"; }
+E_LINUX=$(entry_field linux | head -1)
+E_DTB=$(entry_field devicetree | head -1)
+E_INITRDS=$(entry_field initrd)
+# Keep the kernel options except the postmarketOS / root specific ones
+E_OPTIONS=$(entry_field options | tr ' ' '\n' | \
+	grep -v -E '^(pmos_|root=|rootfstype=|rootflags=|init=)' | grep -v '^$' | tr '\n' ' ' || true)
+[ -n "$E_LINUX" ] || die "pmOS boot entry has no 'linux' line"
+
+# --- Arch Linux ARM tarball ---------------------------------------------------
+mkdir -p "$CACHE"
+TARBALL="$CACHE/ArchLinuxARM-aarch64-latest.tar.gz"
+log "Downloading Arch Linux ARM rootfs (only if changed)"
+if [ -f "$TARBALL" ]; then
+	curl -fL -z "$TARBALL" -o "$TARBALL" "$ALARM_URL"
+else
+	curl -fL -o "$TARBALL" "$ALARM_URL"
+fi
+curl -fsSL -o "$TARBALL.md5" "$ALARM_URL.md5"
+(cd "$CACHE" && md5sum -c "$(basename "$TARBALL").md5") || die "tarball checksum mismatch"
+
+# --- create the image ---------------------------------------------------------
+log "Creating $SIZE image $OUT_IMG"
+rm -f "$OUT_IMG"
+truncate -s "$SIZE" "$OUT_IMG"
+LOOP=$(losetup -b 4096 -P -f --show "$OUT_IMG")
+sfdisk -q "$LOOP" <<EOF
+label: gpt
+size=512MiB, type=uefi, name=arch_boot
+type=linux, name=arch_root
+EOF
+partx -u "$LOOP"
+udevadm settle
+mkfs.vfat -F 32 -S 4096 -s 1 -n ARCH_BOOT "${LOOP}p1" >/dev/null
+mkfs.ext4 -q -F -L arch_root "${LOOP}p2"
+ESP_UUID=$(blkid -s UUID -o value "${LOOP}p1")
+ROOT_UUID=$(blkid -s UUID -o value "${LOOP}p2")
+
+R="$WORK/root"
+mkdir -p "$R"
+mount "${LOOP}p2" "$R"
+
+log "Extracting Arch Linux ARM rootfs"
+bsdtar -xpf "$TARBALL" -C "$R"
+
+# --- set up Arch inside the chroot ---------------------------------------------
+in_chroot() { arch-chroot "$R" /bin/bash -euo pipefail -c "$1"; }
+
+# pacman's download sandbox (Landlock) does not work under qemu-user
+PACMAN_OPTS="--noconfirm"
+if in_chroot "pacman -S --help" 2>/dev/null | grep -q -- '--disable-sandbox'; then
+	PACMAN_OPTS="$PACMAN_OPTS --disable-sandbox"
+fi
+
+log "Initialising pacman keyring"
+in_chroot "pacman-key --init && pacman-key --populate archlinuxarm"
+
+log "Replacing the generic Arch Linux ARM kernel with the pipa kernel"
+# Remove only the kernel package; keep mkinitcpio and firmware it pulled in
+in_chroot "pacman -Rdd $PACMAN_OPTS linux-aarch64 || true"
+rm -rf "$R/boot"/*
+
+log "Updating system and installing packages"
+in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf $PACKAGES"
+
+# ESP goes on /boot from here on
+mount "${LOOP}p1" "$R/boot"
+
+log "Copying kernel modules, firmware and device config from postmarketOS"
+mkdir -p "$R/usr/lib/modules"
+cp -a "$WORK/pmos_root/usr/lib/modules/$KVER" "$R/usr/lib/modules/"
+# -n: keep Arch's own copy where both have a file (those stay pacman-owned)
+mkdir -p "$R/usr/lib/firmware"
+for d in usr/lib/firmware lib/firmware; do
+	if [ -d "$WORK/pmos_root/$d" ] && [ ! -L "$WORK/pmos_root/$d" ]; then
+		cp -an "$WORK/pmos_root/$d/." "$R/usr/lib/firmware/"
+	fi
+done
+for p in usr/share/alsa/ucm2/Xiaomi usr/share/alsa/ucm2/conf.d/sm8250 \
+	usr/share/libinput/local-overrides.quirks; do
+	if [ -e "$WORK/pmos_root/$p" ]; then
+		mkdir -p "$R/$(dirname "$p")"
+		cp -an "$WORK/pmos_root/$p" "$R/$(dirname "$p")/"
+	fi
+done
+in_chroot "depmod -a $KVER"
+
+log "Copying bootloader, kernel and device tree from postmarketOS"
+cp -r "$WORK/pmos_boot/." "$R/boot/"
+rm -f "$R/boot/loader/entries/"*.conf
+for i in $E_INITRDS; do rm -f "$R/boot/$i"; done
+
+# Modules postmarketOS puts in its initramfs (display, touch, storage...)
+EXTRA_MODULES=$(find "$WORK/pmos_root/usr/share/mkinitfs" -name '*.modules' -o -name 'modules-initfs' 2>/dev/null | \
+	xargs -r cat | grep -v -E '^\s*(#|$)' | sort -u | sed 's/$/?/' | tr '\n' ' ' || true)
+log "Extra initramfs modules: ${EXTRA_MODULES:-none}"
+mkdir -p "$R/etc/mkinitcpio.conf.d"
+cat > "$R/etc/mkinitcpio.conf.d/pipa.conf" <<EOF
+# Modules from the postmarketOS initramfs for the Xiaomi Pad 6, plus UFS storage
+MODULES=(ufs_qcom? phy_qcom_qmp_ufs? $EXTRA_MODULES)
+EOF
+cat > "$R/etc/mkinitcpio.d/pipa.preset" <<EOF
+# Kernel from postmarketOS (linux-xiaomi-pipa); not managed by pacman
+ALL_kver="$KVER"
+PRESETS=('default')
+default_image="/boot/initramfs-arch.img"
+# autodetect would look at the build machine, not the tablet
+default_options="-S autodetect"
+EOF
+log "Building initramfs"
+in_chroot "mkinitcpio -p pipa"
+
+log "Writing systemd-boot entry"
+mkdir -p "$R/boot/loader/entries"
+{
+	echo "title   Arch Linux ARM"
+	echo "linux   $E_LINUX"
+	echo "initrd  /initramfs-arch.img"
+	[ -n "$E_DTB" ] && echo "devicetree $E_DTB"
+	echo "options root=UUID=$ROOT_UUID rw $E_OPTIONS"
+} > "$R/boot/loader/entries/arch.conf"
+cat "$R/boot/loader/entries/arch.conf"
+cat > "$R/boot/loader/loader.conf" <<EOF
+default arch.conf
+timeout 0
+EOF
+
+log "System configuration"
+cat > "$R/etc/fstab" <<EOF
+UUID=$ROOT_UUID  /      ext4  rw,relatime  0 1
+UUID=$ESP_UUID  /boot  vfat  rw,relatime,fmask=0077,dmask=0077  0 2
+EOF
+echo "$HOSTNAME" > "$R/etc/hostname"
+
+[ -e "$R/usr/share/zoneinfo/$TIMEZONE" ] || die "unknown TIMEZONE: $TIMEZONE"
+ln -sf "/usr/share/zoneinfo/$TIMEZONE" "$R/etc/localtime"
+if ! grep -q "^$LOCALE " "$R/etc/locale.gen"; then
+	grep -q "^#$LOCALE " "$R/etc/locale.gen" || die "unknown LOCALE: $LOCALE"
+	sed -i "s/^#$LOCALE /$LOCALE /" "$R/etc/locale.gen"
+fi
+in_chroot "locale-gen"
+echo "LANG=$LOCALE" > "$R/etc/locale.conf"
+echo "KEYMAP=$KEYMAP" > "$R/etc/vconsole.conf"
+
+log "Users"
+if [ "$REMOVE_ALARM_USER" = "yes" ] && in_chroot "id alarm" >/dev/null 2>&1; then
+	in_chroot "userdel -r alarm"
+fi
+if [ -n "$USERNAME" ]; then
+	# Only groups that exist on this system
+	GROUPS_OK=$(for g in $USER_GROUPS; do
+		in_chroot "getent group $g" >/dev/null 2>&1 && printf '%s,' "$g"
+	done; true)
+	in_chroot "id $USERNAME" >/dev/null 2>&1 || \
+		in_chroot "useradd -m -s /bin/bash ${GROUPS_OK:+-G ${GROUPS_OK%,}} $USERNAME"
+	# Passwords go in on stdin, so they never show up in the build log
+	printf '%s:%s\n' "$USERNAME" "$PASSWORD" | arch-chroot "$R" chpasswd
+	echo '%wheel ALL=(ALL:ALL) ALL' > "$R/etc/sudoers.d/10-wheel"
+	chmod 440 "$R/etc/sudoers.d/10-wheel"
+fi
+if [ -n "$ROOT_PASSWORD" ]; then
+	printf 'root:%s\n' "$ROOT_PASSWORD" | arch-chroot "$R" chpasswd
+else
+	in_chroot "passwd -l root"
+fi
+
+log "Enabling services: NetworkManager sshd $SERVICES"
+in_chroot "systemctl enable NetworkManager sshd $SERVICES"
+
+if [ -n "$CUSTOMIZE_SCRIPT" ]; then
+	log "Running $(basename "$CUSTOMIZE_SCRIPT")"
+	cp "$CUSTOMIZE_SCRIPT" "$R/root/arch-customize.sh"
+	arch-chroot "$R" /usr/bin/env USERNAME="$USERNAME" HOSTNAME="$HOSTNAME" \
+		/bin/bash /root/arch-customize.sh
+	rm -f "$R/root/arch-customize.sh"
+fi
+
+in_chroot "pacman -Scc $PACMAN_OPTS >/dev/null || true"
+
+log "Done: $OUT_IMG"
+sync

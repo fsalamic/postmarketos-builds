@@ -117,6 +117,28 @@ jobs:
            path: out/*.apk
            retention-days: 7
 
+      - name: Build Arch Linux ARM image
+        run: |
+           # Tools for building the Arch rootfs (no-op once installed)
+           sudo apt-get install -y -qq --no-install-recommends \
+             libarchive-tools qemu-user-static binfmt-support \
+             arch-install-scripts dosfstools e2fsprogs util-linux curl
+           # Release pmbootstrap's mounts and loop devices first; the exported
+           # (Plasma) image is only read for its bootloader, kernel and firmware
+           pmbootstrap shutdown || true
+           rm -rf out/*
+           sudo ./scripts/build-arch.sh "$(readlink -f /tmp/postmarketOS-export/xiaomi-pipa.img)" \
+             out/arch-xiaomi-pipa-${{ matrix.panel }}.img arch-pipa.conf
+           sudo chown "$(id -u):$(id -g)" out/*.img
+           ls -lh out/
+
+      - name: Upload artifacts xiaomi-pipa Arch Linux ARM
+        uses: actions/upload-artifact@v4
+        with:
+           name: xiaomi-pipa-${{ matrix.panel }}-arch
+           path: out/*.img
+           retention-days: 7
+
       - name: Show pmbootstrap log on failure
         if: failure()
         run: |
