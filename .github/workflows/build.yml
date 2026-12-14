@@ -123,6 +123,27 @@ jobs:
              sed -i 's|^\tcp "$srcdir/config-$_flavor.$arch" .config$|&\n\tmake ARCH="$_carch" LLVM=1 olddefconfig|' APKBUILD
            fi
            grep -q 'LLVM=1 olddefconfig' APKBUILD
+           # The device tree wires the DisplayPort controller to the USB-C PHY,
+           # but leaves it disabled (sm8250.dtsi's default): the port enters
+           # DisplayPort mode and the screen is detected, yet no DP output
+           # exists and the screen stays black. Enable it in the pipa dts files.
+           python3 - APKBUILD <<'PY'
+           import sys
+           p = sys.argv[1]
+           s = open(p).read()
+           anchor = '\tmake ARCH="$_carch" LLVM=1 olddefconfig\n'
+           add = (
+               '\t# USB-C display out: enable the DisplayPort controller\n'
+               '\tset -- arch/arm64/boot/dts/qcom/*pipa*.dts\n'
+               '\t[ -e "$1" ] || { error "no pipa dts found"; return 1; }\n'
+               '\tfor _f; do printf \'\\n&mdss_dp {\\n\\tstatus = "okay";\\n};\\n\' >> "$_f"; done\n'
+           )
+           if 'enable the DisplayPort controller' not in s:
+               assert s.count(anchor) == 1, "olddefconfig line not found"
+               s = s.replace(anchor, anchor + add)
+           open(p, 'w').write(s)
+           PY
+           grep -q 'enable the DisplayPort controller' APKBUILD
            PKGREL=$(sed -n 's/^pkgrel=//p' APKBUILD)
            sed -i "s/^pkgrel=.*/pkgrel=$((PKGREL + 100))/" APKBUILD
            git diff --stat
