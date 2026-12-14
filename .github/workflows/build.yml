@@ -13,8 +13,9 @@ jobs:
       max-parallel: 1
       matrix:
         # The Xiaomi Pad 6 ships with one of two display panels; each needs
-        # its own kernel/device tree subpackage (device-xiaomi-pipa-kernel-*)
-        panel: ["csot", "tianma"]
+        # its own kernel/device tree subpackage (device-xiaomi-pipa-kernel-*).
+        # Only Tianma is built; add "csot" to the list to build that too.
+        panel: ["tianma"]
 
     runs-on: self-hosted
     steps:
@@ -60,6 +61,9 @@ jobs:
       - name: Build the xiaomi-pipa without DE
         run: |
            cp xiaomi-pipa.cfg ~/.config/pmbootstrap_v3.cfg
+           # Start clean: unmount chroots and detach loop devices (/dev/install)
+           # that an earlier job on this runner may have left behind
+           pmbootstrap shutdown || true
            pmbootstrap config kernel ${{ matrix.panel }}
            pmbootstrap install --password 147147
            pmbootstrap export
@@ -117,3 +121,8 @@ jobs:
         if: failure()
         run: |
            tail -n 300 ~/.local/var/pmbootstrap/log.txt || true
+
+      - name: Release pmbootstrap mounts and loop devices
+        if: always()
+        run: |
+           pmbootstrap shutdown || true
