@@ -566,6 +566,52 @@ WantedBy=graphical-session.target
 PEN
 in_chroot "systemctl --global enable pipa-pen-notify.service"
 
+# Auto-rotate at login: the accelerometer is on the sensor DSP, which needs
+# ~50 s after boot before it delivers data. KWin claims it at login, gets
+# nothing and never retries, so rotation only works after the auto-rotate
+# policy is changed. pipa-autorotate-kick waits for the sensor and does that.
+cat > "$R/usr/local/bin/pipa-autorotate-kick" <<'ROT'
+#!/bin/sh
+# The accelerometer sits on the sensor DSP (SLPI), which needs ~50 s after
+# boot before it delivers data. KWin claims the sensor at login, gets no
+# readings and never asks again, so auto-rotate stays dead until the policy
+# is changed. Wait until iio-sensor-proxy has opened the accelerometer (it
+# logs the mount matrix then), then switch each output's auto-rotate policy
+# off and back on, which makes KWin claim the sensor again.
+i=0
+while [ $i -lt 120 ]; do
+	[ -n "$(journalctl -b -q -u iio-sensor-proxy -g 'Mount matrix' -n 1 2>/dev/null)" ] && break
+	sleep 2
+	i=$((i + 2))
+done
+sleep 2
+kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' |
+	awk '/^Output:/ { o = $3 } /Auto Rotate Policy:/ { print o, $4 }' |
+	while read -r out pol; do
+		case "$pol" in never|incapable|"") continue ;; esac
+		kscreen-doctor "output.$out.autoRotatePolicy.never" >/dev/null 2>&1
+		sleep 1
+		kscreen-doctor "output.$out.autoRotatePolicy.$pol" >/dev/null 2>&1
+		echo "re-enabled auto-rotate on $out ($pol)"
+	done
+exit 0
+ROT
+chmod 755 "$R/usr/local/bin/pipa-autorotate-kick"
+cat > "$R/usr/lib/systemd/user/pipa-autorotate-kick.service" <<'ROT'
+[Unit]
+Description=Re-enable auto-rotate once the sensor DSP is ready
+After=graphical-session.target plasma-kwin_wayland.service
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pipa-autorotate-kick
+
+[Install]
+WantedBy=graphical-session.target
+ROT
+in_chroot "systemctl --global enable pipa-autorotate-kick.service"
+
 # Wi-Fi power saving on the ath11k chip stalls traffic for seconds at a time
 # without disconnecting, which breaks streaming (YouTube stops after the
 # buffered part). Turn it off.
