@@ -579,8 +579,11 @@ NM
 # make up a random one every boot, so have NetworkManager use a generated MAC
 # that stays the same across reboots (pmOS does the same). A fixed stable-id
 # gives one MAC for all networks, derived from this install's NetworkManager
-# secret key. /run/NetworkManager/conf.d/60-pipa-factory-mac.conf overrides it.
-cat > "$R/etc/NetworkManager/conf.d/50-stable-mac.conf" <<'NM'
+# secret key. /run/NetworkManager/conf.d/60-pipa-factory-mac.conf overrides it:
+# NetworkManager reads /usr/lib, then /run, then /etc (file names only order
+# files within that), so this must not be in /etc, or it would win.
+mkdir -p "$R/usr/lib/NetworkManager/conf.d"
+cat > "$R/usr/lib/NetworkManager/conf.d/50-pipa-stable-mac.conf" <<'NM'
 [device]
 wifi.scan-rand-mac-address=yes
 
