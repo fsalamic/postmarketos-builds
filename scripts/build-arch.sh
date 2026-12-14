@@ -67,8 +67,6 @@ fi
 [ -n "$CONFIG" ] && log "Settings: $CONFIG (size $IMG_SIZE, user ${USERNAME:-none}, packages: ${PACKAGES:-none})"
 
 WORK=$(mktemp -d /var/tmp/arch-pipa.XXXXXX)
-PLOOP=""
-LOOP=""
 cleanup() {
 	set +e
 	# gpg-agent started by pacman-key keeps the rootfs busy
@@ -77,11 +75,29 @@ cleanup() {
 	for m in "$WORK/root/boot" "$WORK/root" "$WORK/pmos_boot" "$WORK/pmos_root"; do
 		mountpoint -q "$m" && umount -R "$m"
 	done
-	[ -n "$LOOP" ] && losetup -d "$LOOP"
-	[ -n "$PLOOP" ] && losetup -d "$PLOOP"
+	# Detach every loop device backed by the two images
+	for img in "$PMOS_IMG" "$OUT_IMG"; do
+		[ -e "$img" ] && losetup -j "$img" | cut -d: -f1 | xargs -r -n1 losetup -d
+	done
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+# The tablet's storage uses 4096-byte sectors, and so do the partition tables
+# of the pmOS image and of our image. Instead of relying on the kernel to find
+# the partitions on a 4K loop device (losetup -b 4096 -P does not do that on
+# every host), read the partition table with sfdisk and attach each partition
+# as its own loop device at its byte offset.
+SECTOR=4096
+# part_loop <image> <partition number> [extra losetup options]
+part_loop() {
+	local img=$1 n=$2 start size
+	shift 2
+	read -r start size < <(sfdisk -q --sector-size $SECTOR -d "$img" | \
+		awk -F'[=,]' -v n="$n" '/: start=/ { if (++i == n) { gsub(/ /, "", $2); gsub(/ /, "", $4); print $2, $4 } }')
+	[ -n "${start:-}" ] && [ -n "${size:-}" ] || die "partition $n not found in $img"
+	losetup -f --show -o $((start * SECTOR)) --sizelimit $((size * SECTOR)) "$@" "$img"
+}
 
 # --- qemu binfmt -------------------------------------------------------------
 # pmbootstrap registers its own qemu-aarch64 handler (interpreter path inside
@@ -101,11 +117,13 @@ grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null || \
 
 # --- open the postmarketOS image --------------------------------------------
 log "Mounting postmarketOS image $PMOS_IMG"
-PLOOP=$(losetup -b 4096 -P -r -f --show "$PMOS_IMG")
-udevadm settle
+log "postmarketOS partition table:"
+sfdisk -q --sector-size $SECTOR -l "$PMOS_IMG"
+PMOS_BOOT_DEV=$(part_loop "$PMOS_IMG" 1 -r)
+PMOS_ROOT_DEV=$(part_loop "$PMOS_IMG" 2 -r)
 mkdir -p "$WORK/pmos_boot" "$WORK/pmos_root"
-mount -o ro "${PLOOP}p1" "$WORK/pmos_boot"
-mount -o ro "${PLOOP}p2" "$WORK/pmos_root"
+mount -o ro "$PMOS_BOOT_DEV" "$WORK/pmos_boot"
+mount -o ro "$PMOS_ROOT_DEV" "$WORK/pmos_root"
 
 log "postmarketOS boot partition:"
 (cd "$WORK/pmos_boot" && find . -maxdepth 3 | sort)
@@ -144,22 +162,22 @@ curl -fsSL -o "$TARBALL.md5" "$ALARM_URL.md5"
 log "Creating $SIZE image $OUT_IMG"
 rm -f "$OUT_IMG"
 truncate -s "$SIZE" "$OUT_IMG"
-LOOP=$(losetup -b 4096 -P -f --show "$OUT_IMG")
-sfdisk -q "$LOOP" <<EOF
+sfdisk -q --sector-size $SECTOR "$OUT_IMG" <<EOF
 label: gpt
 size=512MiB, type=uefi, name=arch_boot
 type=linux, name=arch_root
 EOF
-partx -u "$LOOP"
-udevadm settle
-mkfs.vfat -F 32 -S 4096 -s 1 -n ARCH_BOOT "${LOOP}p1" >/dev/null
-mkfs.ext4 -q -F -L arch_root "${LOOP}p2"
-ESP_UUID=$(blkid -s UUID -o value "${LOOP}p1")
-ROOT_UUID=$(blkid -s UUID -o value "${LOOP}p2")
+sfdisk -q --sector-size $SECTOR -l "$OUT_IMG"
+BOOT_DEV=$(part_loop "$OUT_IMG" 1)
+ROOT_DEV=$(part_loop "$OUT_IMG" 2)
+mkfs.vfat -F 32 -S $SECTOR -s 1 -n ARCH_BOOT "$BOOT_DEV" >/dev/null
+mkfs.ext4 -q -F -L arch_root "$ROOT_DEV"
+ESP_UUID=$(blkid -s UUID -o value "$BOOT_DEV")
+ROOT_UUID=$(blkid -s UUID -o value "$ROOT_DEV")
 
 R="$WORK/root"
 mkdir -p "$R"
-mount "${LOOP}p2" "$R"
+mount "$ROOT_DEV" "$R"
 
 log "Extracting Arch Linux ARM rootfs"
 bsdtar -xpf "$TARBALL" -C "$R"
@@ -185,7 +203,7 @@ log "Updating system and installing packages"
 in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf $PACKAGES"
 
 # ESP goes on /boot from here on
-mount "${LOOP}p1" "$R/boot"
+mount "$BOOT_DEV" "$R/boot"
 
 log "Copying kernel modules, firmware and device config from postmarketOS"
 mkdir -p "$R/usr/lib/modules"
