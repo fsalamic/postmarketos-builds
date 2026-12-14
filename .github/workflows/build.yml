@@ -58,7 +58,7 @@ jobs:
           git reset --hard origin/main
           git log -1 --format='pmaports: %h %ci %s'
 
-      - name: Build the pipa kernel with USB-C DisplayPort
+      - name: Build the pipa kernel with USB-C DisplayPort and RTC fix
         run: |
            # pmOS's linux-xiaomi-pipa is built without CONFIG_TYPEC_DP_ALTMODE,
            # so the USB-C port never switches to DisplayPort and display out
@@ -70,6 +70,13 @@ jobs:
            cd ~/.local/var/pmbootstrap/cache_git/pmaports/device/testing/linux-xiaomi-pipa
            sed -i 's/^# CONFIG_TYPEC_DP_ALTMODE is not set$/CONFIG_TYPEC_DP_ALTMODE=m/' config-xiaomi-pipa.aarch64
            grep -qx 'CONFIG_TYPEC_DP_ALTMODE=m' config-xiaomi-pipa.aarch64
+           # The PMIC's RTC can't be set from Linux (Android keeps the real time as
+           # an offset elsewhere), so it reads 1972. With RTC_HCTOSYS the kernel
+           # copies that into the system clock at boot, after systemd already
+           # restored the last known time; without network time the tablet then
+           # runs in 1972. Keep systemd's time instead.
+           sed -i 's/^CONFIG_RTC_HCTOSYS=y$/# CONFIG_RTC_HCTOSYS is not set/' config-xiaomi-pipa.aarch64
+           grep -qx '# CONFIG_RTC_HCTOSYS is not set' config-xiaomi-pipa.aarch64
            # Let Kconfig fill in anything the new option pulls in, instead of
            # stopping at a prompt
            if ! grep -q olddefconfig APKBUILD; then
