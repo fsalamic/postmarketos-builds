@@ -797,6 +797,12 @@ UNIT
 
 log "Enabling services: NetworkManager sshd $SERVICES"
 in_chroot "systemctl enable NetworkManager sshd $SERVICES"
+# Arch Linux ARM enables systemd-networkd for its wired en*/eth* configs.
+# NetworkManager handles all networking here, so networkd only adds a
+# systemd-networkd-wait-online that times out (and fails) at every boot.
+# systemd-resolved stays: NetworkManager uses it for DNS.
+in_chroot "systemctl disable systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service 2>/dev/null || true"
+rm -f "$R/etc/systemd/network/en.network" "$R/etc/systemd/network/eth.network"
 
 if [ -n "$CUSTOMIZE_SCRIPT" ]; then
 	log "Running $(basename "$CUSTOMIZE_SCRIPT")"
