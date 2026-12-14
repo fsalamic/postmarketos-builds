@@ -236,7 +236,7 @@ log "Updating system and installing packages"
 # back to the "Pro Audio" profile, which doesn't route sound to the speakers.
 in_chroot "pacman -Syu $PACMAN_OPTS --needed mkinitcpio linux-firmware networkmanager sudo alsa-ucm-conf \
 	alsa-utils pipewire pipewire-pulse wireplumber rtkit \
-	cloud-guest-utils $PACKAGES"
+	cloud-guest-utils tuned tuned-ppd $PACKAGES"
 if in_chroot "pacman -Q pipewire-alsa" >/dev/null 2>&1; then
 	in_chroot "pacman -Rdd $PACMAN_OPTS pipewire-alsa"
 fi
@@ -331,6 +331,50 @@ ExecStart=/usr/local/bin/pipa-growroot
 WantedBy=multi-user.target
 GROW
 in_chroot "systemctl enable pipa-growroot.service"
+
+# Power profiles (Plasma's battery applet): tuned-ppd offers the
+# power-profiles-daemon interface. This SoC has no platform profiles, so the
+# profiles set the CPU governor; power saver also caps the big cores.
+for prof in powersave balanced performance; do
+	mkdir -p "$R/etc/tuned/profiles/pipa-$prof"
+done
+cat > "$R/etc/tuned/profiles/pipa-powersave/tuned.conf" <<'TUNED'
+[main]
+summary=Xiaomi Pad 6: power saver (big cores capped at 1.5 GHz)
+
+[cpu]
+governor=schedutil
+
+[sysfs]
+/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq=1500000
+/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq=1500000
+TUNED
+cat > "$R/etc/tuned/profiles/pipa-balanced/tuned.conf" <<'TUNED'
+[main]
+summary=Xiaomi Pad 6: balanced
+
+[cpu]
+governor=schedutil
+TUNED
+cat > "$R/etc/tuned/profiles/pipa-performance/tuned.conf" <<'TUNED'
+[main]
+summary=Xiaomi Pad 6: performance (CPUs at full clock)
+
+[cpu]
+governor=performance
+TUNED
+cat > "$R/etc/tuned/ppd.conf" <<'TUNED'
+[main]
+default=balanced
+battery_detection=false
+sysfs_acpi_monitor=false
+
+[profiles]
+power-saver=pipa-powersave
+balanced=pipa-balanced
+performance=pipa-performance
+TUNED
+in_chroot "systemctl enable tuned.service tuned-ppd.service"
 
 # Wi-Fi power saving on the ath11k chip stalls traffic for seconds at a time
 # without disconnecting, which breaks streaming (YouTube stops after the
