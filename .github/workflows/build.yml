@@ -8,8 +8,13 @@ on:
 jobs:
   build-image:
     strategy:
+      fail-fast: false
+      # One runner, shared pmbootstrap work dir: build one panel at a time
+      max-parallel: 1
       matrix:
-        version: ["default"]
+        # The Xiaomi Pad 6 ships with one of two display panels; each needs
+        # its own kernel/device tree subpackage (device-xiaomi-pipa-kernel-*)
+        panel: ["csot", "tianma"]
 
     runs-on: self-hosted
     steps:
@@ -39,68 +44,76 @@ jobs:
 
       - name: Set up pmaports
         run: |
+          # On the first run this clones pmaports; it then stops with
+          # "EOF when reading a line" at the device question, which is fine
+          # because the config is copied in below.
           echo -e '\n\n' | pmbootstrap init || true
+          # xiaomi-pipa is in upstream pmaports (device/testing). Make sure the
+          # checkout is plain upstream main, also on a runner that kept the old
+          # pipa-project fork from earlier runs.
           cd ~/.local/var/pmbootstrap/cache_git/pmaports
-          git remote
           git remote remove pipa 2>/dev/null || true
-          git remote add pipa https://github.com/pipa-project/pmaports-pipa.git
-          DEFAULT_BRANCH=$(git remote show pipa | awk '/HEAD branch/ {print $NF}')
-          git fetch pipa $DEFAULT_BRANCH
-          git reset --hard pipa/$DEFAULT_BRANCH
+          git fetch origin main
+          git reset --hard origin/main
+          git log -1 --format='pmaports: %h %ci %s'
 
       - name: Build the xiaomi-pipa without DE
         run: |
            cp xiaomi-pipa.cfg ~/.config/pmbootstrap_v3.cfg
-           # pmbootstrap 3.x builds in strict mode by default and refuses to
-           # build its own build tools (abuild etc.) on the fly when the pipa
-           # pmaports fork has a different version than the binary repo.
-           # Even 'pmbootstrap build abuild' trips over this, because setting up
-           # the build chroot runs the same check. So: temporarily stop chroot
-           # setup from building anything, build the tools for both the host
-           # (x86_64) and the device (aarch64), then turn it back on.
-           # Each build is a no-op if that package is already up to date.
-           BUILD_TOOLS="abuild apk-tools build-base ccache git pigz"
-           pmbootstrap config build_pkgs_on_install False
-           pmbootstrap build --lax --arch x86_64 $BUILD_TOOLS
-           pmbootstrap build --lax --arch aarch64 $BUILD_TOOLS
-           pmbootstrap config build_pkgs_on_install True
+           pmbootstrap config kernel ${{ matrix.panel }}
            pmbootstrap install --password 147147
            pmbootstrap export
-           cp /tmp/postmarketOS-export/boot.img out/boot-xiaomi-pipa.img
-           cp /tmp/postmarketOS-export/xiaomi-pipa.img out/rootfs-xiaomi-pipa-none.img
+           rm -rf out/*
+           for f in /tmp/postmarketOS-export/*.img; do
+             cp -L "$f" "out/$(basename "${f%.img}")-${{ matrix.panel }}-none.img"
+           done
+           ls -lh out/
 
       - name: Upload artifacts xiaomi-pipa without DE
         uses: actions/upload-artifact@v4
         with:
-           name: xiaomi-pipa-none
+           name: xiaomi-pipa-${{ matrix.panel }}-none
            path: out/*.img*
            retention-days: 7
 
       - name: Build the xiaomi-pipa with KDE Plasma Desktop
         run: |
            yes | pmbootstrap zap
-           rm -r out/*
-           pmbootstrap install --password 147147 --add postmarketos-ui-plasma-desktop
-           cat ~/.local/var/pmbootstrap/log.txt
+           rm -rf out/*
+           pmbootstrap config ui plasma-desktop
+           pmbootstrap install --password 147147
            pmbootstrap export
-           cp /tmp/postmarketOS-export/boot.img out/boot-xiaomi-pipa.img
-           cp /tmp/postmarketOS-export/xiaomi-pipa.img out/rootfs-xiaomi-pipa-plasma.img
+           for f in /tmp/postmarketOS-export/*.img; do
+             cp -L "$f" "out/$(basename "${f%.img}")-${{ matrix.panel }}-plasma.img"
+           done
+           ls -lh out/
 
       - name: Upload artifacts xiaomi-pipa with KDE Plasma Desktop
         uses: actions/upload-artifact@v4
         with:
-           name: xiaomi-pipa-plasma
+           name: xiaomi-pipa-${{ matrix.panel }}-plasma
            path: out/*.img*
            retention-days: 7
 
       - name: Copy xiaomi-pipa kernel
         run: |
-           rm -r out/*
-           cp ~/.local/var/pmbootstrap/packages/edge/aarch64/linux-postmarketos-qcom-sm8250-pipa-*.apk out/
+           rm -rf out/*
+           # Locally built packages land in packages/, prebuilt ones from the
+           # binary repo in cache_apk_aarch64/: take the newest from either.
+           KERNEL=$(find ~/.local/var/pmbootstrap/packages ~/.local/var/pmbootstrap/cache_apk_aarch64 \
+             -name 'linux-xiaomi-pipa-[0-9]*.apk' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+           if [ -z "$KERNEL" ]; then echo "linux-xiaomi-pipa apk not found"; exit 1; fi
+           cp "$KERNEL" out/
+           ls -lh out/
 
       - name: Upload artifacts xiaomi-pipa kernel
         uses: actions/upload-artifact@v4
         with:
-           name: xiaomi-pipa-kernel
+           name: xiaomi-pipa-${{ matrix.panel }}-kernel
            path: out/*.apk
            retention-days: 7
+
+      - name: Show pmbootstrap log on failure
+        if: failure()
+        run: |
+           tail -n 300 ~/.local/var/pmbootstrap/log.txt || true
