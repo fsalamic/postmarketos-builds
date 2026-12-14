@@ -435,6 +435,20 @@ cat > "$R/etc/NetworkManager/conf.d/wifi-powersave.conf" <<'NM'
 wifi.powersave = 2
 NM
 
+# Stable Wi-Fi MAC address. The QCA6390 gets no factory MAC under U-Boot (the
+# Android bootloader normally passes it in), so ath11k makes up a random one
+# every boot. Have NetworkManager use a generated MAC that stays the same
+# across reboots instead (pmOS does the same). A fixed stable-id gives one MAC
+# for all networks, derived from this install's NetworkManager secret key.
+cat > "$R/etc/NetworkManager/conf.d/stable-mac.conf" <<'NM'
+[device]
+wifi.scan-rand-mac-address=yes
+
+[connection]
+wifi.cloned-mac-address=stable
+connection.stable-id=pipa
+NM
+
 # WirePlumber settings from pmOS's soc-qcom package (16-bit, 48 kHz, large
 # buffers for all ALSA devices). Without them PipeWire opens the sound card
 # with settings the Pad 6's speaker amplifiers (aw88261) can't start with
